@@ -6,7 +6,9 @@ An experimental CPU renderer for [Manim Community](https://github.com/ManimCommu
 
 ## Run from source
 
-Tested on Linux x86-64 with Python 3.12. Install Manim's system prerequisites and [uv](https://docs.astral.sh/uv/). Put the **Blood 0.0.25** compiler from the [release archive](https://github.com/anomalyco/blood/releases/tag/v0.0.25) on `PATH`, keeping its `share/` and `std-store/` alongside it. No compiler is needed when installing a prebuilt wheel.
+Tested on Linux x86-64 with Python 3.12. Install Manim's system prerequisites and [uv](https://docs.astral.sh/uv/). Put the **Blood 0.0.26** compiler from the [release archive](https://github.com/anomalyco/blood/releases/tag/v0.0.26) on `PATH`, keeping its `share/` and `std-store/` alongside it. Blood 0.0.25 also works. No compiler is needed when installing a prebuilt wheel.
+
+**Apple Silicon:** use macOS 15 or newer, Xcode Command Line Tools (`xcode-select --install`), and native arm64 Python and Blood (not Rosetta). Install the Manim build prerequisites with `brew install pkg-config cairo pango`. Check `blood --version` in the same shell you use for `uv sync`. After switching Blood versions, add `--reinstall-package manim-bloodflow` to the sync command below to rebuild both native binaries.
 
 ```sh
 uv sync --python 3.12 --extra host
@@ -80,7 +82,7 @@ The wheel contains a generic-CPU shared library, the terminal executable and the
 
 ```sh
 uv venv --python 3.12 /tmp/bloodflow-test
-wheel=$(realpath dist/*-linux_x86_64.whl)
+wheel=$(realpath dist/*-py3-none-*.whl)  # start with an empty dist/ before uv build
 uv pip install --python /tmp/bloodflow-test/bin/python "manim-bloodflow[host] @ file://$wheel"
 /tmp/bloodflow-test/bin/bloodflow play --last
 ```

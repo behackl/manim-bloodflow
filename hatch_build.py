@@ -11,14 +11,24 @@ from tempfile import TemporaryDirectory
 
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
+SUPPORTED_BLOOD = ("0.0.25", "0.0.26")
+
 
 class BloodBuild(BuildHookInterface):
     def initialize(self, version, build_data):
         compiler = shutil.which("blood")
-        if not compiler or subprocess.check_output(
-            [compiler, "--version"], text=True
-        ).split()[:2] != ["blood", "0.0.25"]:
-            raise RuntimeError("Building Bloodflow requires Blood 0.0.25 on PATH")
+        required = " or ".join(SUPPORTED_BLOOD)
+        if not compiler:
+            raise RuntimeError(f"Blood not found on PATH. Install Blood {required}.")
+        source = Path(self.root) / "blood"
+        banner = subprocess.check_output(
+            [compiler, "--version"], cwd=source, text=True
+        ).strip()
+        fields = banner.split()
+        if len(fields) < 2 or fields[0] != "blood" or fields[1] not in SUPPORTED_BLOOD:
+            raise RuntimeError(
+                f"Bloodflow requires Blood {required}; {compiler} reported {banner!r}."
+            )
         tag = sysconfig.get_platform().replace("-", "_").replace(".", "_")
         if sys.platform == "darwin" and platform.machine() == "arm64":
             tag = f"macosx_{platform.mac_ver()[0].split('.')[0]}_0_arm64"
@@ -36,7 +46,7 @@ class BloodBuild(BuildHookInterface):
             artifact = Path(self.stage.name) / name
             subprocess.run(
                 [compiler, "build", *args, "-o", artifact],
-                cwd=Path(self.root) / "blood",
+                cwd=source,
                 env={**os.environ, "BLOOD_CPU": "generic"},
                 check=True,
             )

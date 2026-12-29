@@ -3,8 +3,24 @@ on: [pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
-  linux:
-    runs-on: ubuntu-24.04
+  wheel:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+            version: 0.0.25
+            sha256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+          - os: ubuntu-24.04
+            target: linux-x86_64
+            version: 0.0.26
+            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+          - os: macos-15
+            target: macos-arm64
+            version: 0.0.26
+            sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
       BLOOD_THREADS: "2"
@@ -18,11 +34,16 @@ jobs:
           python-version: "3.12"
       - name: Install build prerequisites
         run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libcairo2-dev libpango1.0-dev
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            brew install pkg-config cairo pango
+          else
+            sudo apt-get update
+            sudo apt-get install -y pkg-config libcairo2-dev libpango1.0-dev
+          fi
           python -m pip install uv ruff
-          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tar.gz"
-          echo "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  $RUNNER_TEMP/blood.tar.gz" | sha256sum --check
+          version=${{ matrix.version }}
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-${{ matrix.target }}.tar.gz" -o "$RUNNER_TEMP/blood.tar.gz"
+          echo "${{ matrix.sha256 }}  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c -
           mkdir "$RUNNER_TEMP/compiler"
           tar xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/compiler"
       - name: Check and build from sdist
@@ -35,7 +56,7 @@ jobs:
       - name: Test installation without compiler
         run: |
           uv venv --python 3.12
-          wheel=$(realpath dist/*-linux_x86_64.whl)
+          wheel=$(realpath dist/*-py3-none-*.whl)
           uv pip install "manim-bloodflow[host] @ file://$wheel" pytest
           uv pip check
           .venv/bin/python -m pytest -q
