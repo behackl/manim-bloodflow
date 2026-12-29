@@ -1,0 +1,114 @@
+namespace bloodflow
+
+// Keep in sync with native.py. A stale editable build must not decode a
+// newer command stream or reuse animation segments from a different revision.
+@export("bf_revision_v1")
+pub fn revision() -> i32 { 7 }
+
+priv fn valid_size(w: u64, h: u64, bytes: u64) -> bool {
+    w > 0 && h > 0 && w <= 8192 && h <= 8192 && w * h <= 16_777_216 && bytes == w * h * 4
+}
+
+// Borrow both buffers from the host only for the duration of this call.
+// Zero is reserved for a runtime trap; negative statuses are input errors.
+@export("bf_draw_v1")
+pub fn draw(w: u32, h: u32, packet: [u8], mut dst: [u8]) -> i32 {
+    let width = w.to_u64()
+    let height = h.to_u64()
+    if !valid_size(width, height, dst.len()) { return -1 }
+    raster_into(width, height, packet, mut dst) catch { BadPacket {} => return -2 }
+    1
+}
+
+// Draw an ordered suffix over a caller-owned copy of a saved 2D prefix.
+// This entry point requires an initialized premultiplied RGBA destination.
+@export("bf_over_v1")
+pub fn over(w: u32, h: u32, commands: [u8], mut dst: [u8]) -> i32 {
+    let width = w.to_u64()
+    let height = h.to_u64()
+    if !valid_size(width, height, dst.len()) { return -1 }
+    let g = grid(width, height)
+    paths(mut g, mut dst, commands) catch { BadPacket {} => return -2 }
+    1
+}
+
+// Keep all coordinates (including gradient axes) in the original view. The
+// clip bounds restrict writes, not the geometry used to compute coverage.
+priv fn patch(mut g: Grid, mut dst: [u8], data: [u8]) fails { BadPacket } {
+    let r = std.bytes.Reader.new(data)
+    let .Some(bg) = r.take(4) else { fail BadPacket {} }
+    let color = matte(bg)
+    g.left = word(mut r)?
+    g.top = word(mut r)?
+    g.right = word(mut r)?
+    g.bottom = word(mut r)?
+    if g.left >= g.right || g.top >= g.bottom || g.right > g.w || g.bottom > g.h { fail BadPacket {} }
+    for y in g.top..g.bottom {
+        solid(mut dst, y * g.w + g.left, y * g.w + g.right, color)
+    }
+    paths(mut g, mut dst, data[r.pos()..])?
+}
+
+@export("bf_patch_v1")
+pub fn redraw(w: u32, h: u32, data: [u8], mut dst: [u8]) -> i32 {
+    let width = w.to_u64()
+    let height = h.to_u64()
+    if !valid_size(width, height, dst.len()) { return -1 }
+    let g = grid(width, height)
+    patch(mut g, mut dst, data) catch { BadPacket {} => return -2 }
+    1
+}
+
+priv fn parallel_frame(w: u64, h: u64, packet: [u8], mut dst: [u8]) needs { std.tasks.Tasks } fails { BadPacket } {
+    let r = std.bytes.Reader.new(packet)
+    let .Some(magic) = r.take(4) else { fail BadPacket {} }
+    let .Some(bg) = r.take(4) else { fail BadPacket {} }
+    if magic.eq("BFC1") {
+        parallel_paths(w, h, mut dst, packet[r.pos()..], bg)?
+        return
+    }
+    if !magic.eq("BFM3") { fail BadPacket {} }
+    std.tasks.par_for_chunks_mut(mut dst, 65536) { _, mut part => background(mut part, bg) }
+    let g = grid(w, h)
+    let layers = word(mut r)?
+    for _ in 0..layers {
+        let scene = mesh_layer(mut g, mut dst, mut r)?
+        parallel_mesh(scene, mut dst, g)
+    }
+    paths(mut g, mut dst, packet[r.pos()..])?
+}
+
+@export("bf_parallel_v1")
+pub fn threaded(w: u32, h: u32, packet: [u8], mut dst: [u8]) -> i32 {
+    let width = w.to_u64()
+    let height = h.to_u64()
+    if !valid_size(width, height, dst.len()) { return -1 }
+    provide { std.tasks.PoolTasks } {
+        parallel_frame(width, height, packet, mut dst) catch { BadPacket {} => return -2 }
+        1
+    }
+}
+
+// Only the public frame leaves premultiplied space. Recover the exact clear
+// color where quantization (especially alpha zero) would otherwise lose it.
+@export("bf_straight_v1")
+pub fn straight(w: u32, h: u32, bg: [u8], mut dst: [u8]) -> i32 {
+    if !valid_size(w.to_u64(), h.to_u64(), dst.len()) { return -1 }
+    if bg.len() != 4 { return -2 }
+    let clear = matte(bg)
+    let original = std.bytes.load_u32_le(bg, 0)
+    for i in 0..dst.len() / 4 {
+        let offset = 4 * i
+        let alpha = dst[offset + 3].to_u32()
+        if alpha == 255 { continue }
+        if std.bytes.load_u32_le(dst, offset) == clear {
+            std.bytes.store_u32_le_slice(mut dst, offset, original)
+        } else if alpha > 0 {
+            for k in offset..offset + 3 {
+                let c = (dst[k].to_u32() * 255 + alpha / 2) / alpha
+                dst[k] = if c > 255 { 255 } else { c.to_u8() }
+            }
+        }
+    }
+    1
+}

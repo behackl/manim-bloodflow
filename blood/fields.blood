@@ -1,0 +1,215 @@
+namespace bloodflow
+
+// A paint is either the original RGBA stop list, or an affine map from
+// destination pixels to a premultiplied RGBA8 grid (image or colour field).
+// Keep packet offsets, not copies of the texels, while decoding the curves.
+priv struct Brush {
+    start: u64, end: u64, w: u64 = 0, h: u64 = 0,
+    u: V3 = ZERO, v: V3 = ZERO, filter: u64 = 1, opacity: f64 = 1.0,
+}
+
+priv fn brush(mut r: std.bytes.Reader, fields: [Brush]) -> Brush fails { BadPacket } {
+    let n = word(mut r)?
+    if n == 0xfffffffd {
+        let id = word(mut r)?
+        let opacity = double(mut r)?
+        if id == 0 || id > fields.len() || !opacity.is_finite() || opacity < 0.0 || opacity > 1.0 { fail BadPacket {} }
+        let style = fields[id - 1].clone()
+        style.opacity = opacity
+        return move style
+    }
+    if n != 0xffffffff {
+        let start = r.pos()
+        let .Some(_) = r.skip(4 * n) else { fail BadPacket {} }
+        return Brush { start, end: r.pos() }
+    }
+    let w = word(mut r)?
+    let h = word(mut r)?
+    let filter = word(mut r)?
+    if w == 0 || h == 0 || w > 16384 || h > 16384 || filter > 2 { fail BadPacket {} }
+    let u = vec3(mut r)?
+    let v = vec3(mut r)?
+    let start = r.pos()
+    let .Some(_) = r.skip(4 * w * h) else { fail BadPacket {} }
+    Brush { start, end: r.pos(), w, h, u, v, filter }
+}
+
+// Pillow transform bicubic (Keys a = -1); two-tap linear and nearest use the same path.
+priv fn weights(t: f64, filter: u64) -> [f64; 4] {
+    if filter == 0 { return [1.0, 0.0, 0.0, 0.0] }
+    if filter == 1 { return [1.0 - t, t, 0.0, 0.0] }
+    let a = 1.0 - t
+    [-t * a * a, 1.0 + t*t*(t - 2.0), 1.0 + a*a*(a - 2.0), -a * t * t]
+}
+
+priv fn sample_grid(mut dst: [u8], style: Brush, pixels: [u8], idx: u64, x: f64, y: f64, cov: f64) {
+    let u = style.u.x * x + style.u.y * y + style.u.z
+    let v = style.v.x * x + style.v.y * y + style.v.z
+    let color = if style.filter == 0 { filtered(style, pixels, u, v, 1, 0.5) }
+        else if style.filter == 1 { filtered(style, pixels, u, v, 2, 0.0) }
+        else { filtered(style, pixels, u, v, 4, -1.0) }
+    let _ = store_sample(mut dst, 4 * idx, color, cov, false)
+}
+
+// A separable sum may need a direct retry at a rounding boundary.
+@inline(always)
+priv fn store_sample(mut dst: [u8], k: u64, color: simd<f64, 4>, cov: f64, separable: bool) -> bool {
+    let alpha = std.simd.f64x4.lane(color, 3).clamp(0.0, 255.0)
+    let fg = std.simd.f64x4.clamp(color, 0.0, alpha) * std.simd.f64x4.splat(cov)
+    // Unit-sum kernels can undershoot 255 by a few ulps. Skipping
+    // that background term costs <1e-11, inside the tie guard below.
+    let out = if separable && cov == 1.0 && alpha >= 254.99999999999 { fg } else {
+        fg + texel(dst, k) * std.simd.f64x4.splat(1.0 - alpha * cov / 255.0)
+    }
+    // Binary64 spacing at 2^52 is one. Adding this bias rounds four
+    // nonnegative channels to integers in their low mantissa bits.
+    let bias = std.simd.f64x4.splat(4503599627370496.0)
+    let rounded = out + bias
+    let error = out - (rounded - bias)
+    if separable {
+        if std.simd.boolx4.any(std.simd.f64x4.abs(error) > std.simd.f64x4.splat(0.4999999999)) { return false }
+    } else {
+        // Match round() at exact halves that rounded down to even.
+        let tie = error == std.simd.f64x4.splat(0.5)
+        rounded = std.simd.f64x4.select(tie, rounded + std.simd.f64x4.splat(1.0), rounded)
+    }
+    let bytes = std.simd.f64x4.to_array(rounded)
+    for c in 0..4 { dst[k + c] = (bytes[c].to_bits() & 255).to_u8() }
+    true
+}
+
+@derive(Copy)
+priv struct Kernel { offsets: [u64; 4], weights: [f64; 4] }
+
+@inline(always)
+priv fn grid_kernel(filter: u64, u: f64, taps: u64, shift: f64, size: u64) -> Kernel {
+    let values = weights(u - u.floor(), filter)
+    let offsets: [u64; 4] = [0; 4]
+    let first = (u + shift).floor()
+    // Both dimensions fit in u32; avoid wide float-to-integer conversions per tap.
+    let last = (size - 1).to_f64()
+    for i in 0..taps { offsets[i] = (first + i.to_f64()).clamp(0.0, last).to_u32().to_u64() }
+    Kernel { offsets, weights: values }
+}
+
+// Keep tap counts constant for the optimizer and preserve row-major accumulation at ties.
+@inline(always)
+priv fn filtered(style: Brush, pixels: [u8], u: f64, v: f64, taps: u64, shift: f64) -> simd<f64, 4> {
+    let kx = grid_kernel(style.filter, u, taps, shift, style.w)
+    let ky = grid_kernel(style.filter, v, taps, shift, style.h)
+    let color = std.simd.f64x4.splat(0.0)
+    for j in 0..taps {
+        let row = 4 * ky.offsets[j] * style.w
+        for i in 0..taps {
+            let weight = kx.weights[i] * ky.weights[j]
+            color += texel(pixels, row + 4 * kx.offsets[i]) * std.simd.f64x4.splat(weight)
+        }
+    }
+    color
+}
+
+// A separable filter for long axis-aligned spans. Four consecutive source
+// rows have distinct slots even when the image is flipped. Keep the four
+// channels in f64 lanes, without intermediate rounding or clipping.
+priv struct Rows {
+    kernels: Vec<Kernel> = [],
+    start: u64 = 0, end: u64 = 0,
+    tags: [u64; 4] = [std.u64.MAX; 4],
+    colors: Vec<simd<f64, 4>> = [],
+}
+
+@inline(always)
+priv fn texel(pixels: [u8], k: u64) -> simd<f64, 4> {
+    let p = pixels[k..k + 4]
+    std.simd.f64x4.from_array([p[0].to_f64(), p[1].to_f64(), p[2].to_f64(), p[3].to_f64()])
+}
+
+priv fn horizontal(mut cache: Rows, paint: Paint, src: u64, taps: u64) {
+    let slot = src % 4
+    if cache.tags[slot] == src { return }
+    let row = slot * (cache.end - cache.start)
+    let base = 4 * src * paint.style.w
+    for i in 0..cache.kernels.len() {
+        let kernel = cache.kernels[i]
+        let color = std.simd.f64x4.splat(0.0)
+        for j in 0..taps {
+            color += texel(paint.pixels, base + 4 * kernel.offsets[j]) * std.simd.f64x4.splat(kernel.weights[j])
+        }
+        cache.colors[row + i] = color
+    }
+    cache.tags[slot] = src
+}
+
+priv fn grid_span(mut cache: Rows, mut dst: [u8], paint: Paint, row: u64, start: u64, end: u64, y: u64) {
+    let style = paint.style
+    let taps: u64 = if style.filter == 1 { 2 } else { 4 }
+    let shift: f64 = if style.filter == 1 { 0.0 } else { -1.0 }
+    let width = end - start
+    if start != cache.start || end != cache.end {
+        cache.start = start
+        cache.end = end
+        cache.tags = [std.u64.MAX; 4]
+        cache.kernels.clear()
+        for x in start..end {
+            let u = style.u.x * (x.to_f64() + 0.5) + style.u.z
+            cache.kernels.push(grid_kernel(style.filter, u, taps, shift, style.w))
+        }
+        if cache.colors.len() < width * 4 {
+            cache.colors = Vec.filled<simd<f64, 4>>(width * 4, std.simd.f64x4.splat(0.0))
+        }
+    }
+    let py = y.to_f64() + 0.5
+    let v = style.v.y * py + style.v.z
+    let ky = grid_kernel(style.filter, v, taps, shift, style.h)
+    let rows: [u64; 4] = [0; 4]
+    for j in 0..taps {
+        let src = ky.offsets[j]
+        horizontal(mut cache, paint, src, taps)
+        rows[j] = src % 4 * width
+    }
+    for i in 0..width {
+        let k = 4 * (row + start + i)
+        let color = std.simd.f64x4.splat(0.0)
+        for j in 0..taps { color += cache.colors[rows[j] + i] * std.simd.f64x4.splat(ky.weights[j]) }
+        if !store_sample(mut dst, k, color, style.opacity, true) {
+            sample_grid(mut dst, style, paint.pixels, row + start + i, (start + i).to_f64() + 0.5, py, style.opacity)
+        }
+    }
+}
+
+test "separable rows match direct premultiplied samples across borders and flips" {
+    let pixels = Vec.filled<u8>(7 * 5 * 4, 0)
+    for i in 0..35 {
+        let alpha = (i * 43 + 17) % 256
+        for c in 0..3 { pixels[4 * i + c] = ((i * 173 + c * 71) % (alpha + 1)).to_u8() }
+        pixels[4 * i + 3] = alpha.to_u8()
+    }
+    for i in 0..4 {
+        let filter = i % 2 + 1
+        let opacity: f64 = if i < 2 { 1.0 } else { 0.375 }
+        let style = Brush { start: 0, end: pixels.len(), w: 7, h: 5, filter, opacity,
+            u: V3 { x: 0.125, y: 0.0, z: -1.0625 }, v: V3 { x: 0.0, y: -0.5, z: 5.75 } }
+        let origin = Point { x: 0.0, y: 0.0 }
+        let paint = Paint { style, pixels, a: origin, b: origin }
+        let cache = Rows {}
+        let actual = Vec.filled<u8>(80 * 4, 91)
+        let reference = actual.clone()
+        for y in 0..14 {
+            let start: u64 = if y < 9 { 3 } else { 6 }
+            grid_span(mut cache, mut actual, paint, 0, start, 78, y)
+            for x in start..78 { pixel(mut reference, paint, x, x, y, 1.0) }
+            assert actual.eq(reference)
+        }
+    }
+}
+
+test "affine samples round exact halves up, even over a translucent destination" {
+    // At (0.5, 0.5) both rows and columns contribute equally. The blue
+    // channel is zero, so it comes entirely from the destination.
+    let style = Brush { start: 0, end: 16, w: 2, h: 2,
+        u: V3 { x: 0.0, y: 1.0, z: 0.0 }, v: V3 { x: -1.0, y: 0.0, z: 1.0 } }
+    let pixels = b"\x00\x00\x00\xff\x02\x00\x00\xff\x00\x06\x00\xff\x02\x06\x00\xff"
+    let dst = b"\x00\x00\x05\x0d".to_vec()
+    sample_grid(mut dst, style, pixels, 0, 0.5, 0.5, 0.5)
+    assert dst.eq(b"\x01\x02\x03\x86")
+}

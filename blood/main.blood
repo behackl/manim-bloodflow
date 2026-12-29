@@ -1,0 +1,279 @@
+namespace bloodflow
+
+// A cell covers two columns by four rows of premultiplied RGBA8 pixels.
+// Braille numbers its first six dots column-first, then adds a bottom row.
+priv const DOTS: [u8; 8] = [1, 8, 2, 16, 4, 32, 64, 128]
+
+@derive(Copy, Eq)
+priv struct Color { r: i64, g: i64, b: i64 }
+priv const BLACK: Color = Color { r: 0, g: 0, b: 0 }
+
+priv fn Color.energy(c: Color) -> i64 { c.r * c.r + c.g * c.g + c.b * c.b }
+
+priv fn Color.distance(c: Color, other: Color) -> i64 {
+    let diff = Color { r: c.r - other.r, g: c.g - other.g, b: c.b - other.b }
+    diff.energy()
+}
+
+priv fn Color.add(mut c: Color, other: Color) {
+    c.r += other.r
+    c.g += other.g
+    c.b += other.b
+}
+
+priv fn Color.mean(c: Color, n: i64) -> Color {
+    Color { r: c.r / n, g: c.g / n, b: c.b / n }
+}
+
+@derive(Copy, Eq)
+priv struct Cell { fg: Color, bg: Color, dots: u8 }
+
+@derive(Copy, Eq)
+priv enum Mode { Braille, Blocks, Plain, Rgba }
+
+priv fn sample(pixels: [u8], start: u64, stride: u64, mode: Mode) -> Cell {
+    let tile: [Color; 8] = [BLACK; 8]
+    let bright = BLACK
+    let mask: u8 = 0
+    for i in 0..8 {
+        let k = start + (i / 2) * stride + (i % 2) * 4
+        let c = Color {
+            r: pixels[k].to_i64(),
+            g: pixels[k + 1].to_i64(),
+            b: pixels[k + 2].to_i64(),
+        }
+        tile[i] = c
+        if c.energy() > bright.energy() { bright = c }
+        if c.energy() > 900 { mask = mask | DOTS[i] }
+    }
+    if mode == .Plain { return Cell { fg: BLACK, bg: BLACK, dots: mask } }
+    if mode == .Blocks {
+        let top = BLACK
+        let bottom = BLACK
+        for i in 0..4 {
+            top.add(tile[i])
+            bottom.add(tile[i + 4])
+        }
+        return Cell { fg: top.mean(4), bg: bottom.mean(4), dots: 0 }
+    }
+
+    // Separate ink from paper in RGB, not just luma: retain boundaries
+    // even between equally bright hues. A flat tile becomes a solid space.
+    let dark = bright
+    for c in tile {
+        if c.distance(bright) > dark.distance(bright) { dark = c }
+    }
+    if dark == bright { return Cell { fg: BLACK, bg: dark, dots: 0 } }
+    let ink = BLACK
+    let paper = BLACK
+    let count: i64 = 0
+    mask = 0
+    for i in 0..8 {
+        let c = tile[i]
+        if c.distance(bright) < c.distance(dark) {
+            ink.add(c)
+            count += 1
+            mask = mask | DOTS[i]
+        } else {
+            paper.add(c)
+        }
+    }
+    Cell { fg: ink.mean(count), bg: paper.mean(8 - count), dots: mask }
+}
+
+priv fn paint(mut out: std.bytes.Bytes, c: Color, foreground: bool) {
+    out.push_str(if foreground { "\x1b[38;2;" } else { "\x1b[48;2;" })
+    out.push_i64(c.r)
+    out.push_str(";")
+    out.push_i64(c.g)
+    out.push_str(";")
+    out.push_i64(c.b)
+    out.push_str("m")
+}
+
+priv fn glyph(mut out: std.bytes.Bytes, cell: Cell, mode: Mode) {
+    if mode == .Blocks { out.push_str("▀") }
+    else if cell.dots == 0 { out.push_str(" ") }
+    else {
+        // UTF-8 for U+2800 + dots.
+        out.push_byte(0xe2)
+        out.push_byte(0xa0 + (cell.dots >> 6))
+        out.push_byte(0x80 + (cell.dots & 63))
+    }
+}
+
+@derive(Copy)
+priv struct Screen { cols: u64, rows: u64, mode: Mode, live: bool, left: u64, top: u64 }
+
+priv fn render(s: Screen, pixels: [u8], mut prev: Vec<Cell>, mut out: std.bytes.Bytes) {
+    if s.mode == .Rgba {
+        out.push_bytes(pixels)
+        return
+    }
+    let first = prev.is_empty()
+    let fg: Option<Color> = .None
+    let bg: Option<Color> = .None
+    for y in 0..s.rows {
+        let seek = s.live
+        for x in 0..s.cols {
+            let index = y * s.cols + x
+            let cell = sample(pixels, y * s.cols * 32 + x * 8, s.cols * 8, s.mode)
+            if s.live {
+                if first { prev.push(cell) }
+                else if prev[index] == cell {
+                    seek = true
+                    continue
+                } else { prev[index] = cell }
+            }
+            if seek {
+                out.push_str("\x1b[${y + s.top + 1};${x + s.left + 1}H")
+                seek = false
+            }
+            if s.mode != .Plain {
+                if bg != .Some(cell.bg) {
+                    paint(mut out, cell.bg, false)
+                    bg = .Some(cell.bg)
+                }
+                if (cell.dots != 0 || s.mode == .Blocks) && fg != .Some(cell.fg) {
+                    paint(mut out, cell.fg, true)
+                    fg = .Some(cell.fg)
+                }
+            }
+            glyph(mut out, cell, s.mode)
+        }
+        if !s.live {
+            if s.mode != .Plain { out.push_str("\x1b[0m") }
+            out.push_str("\n")
+            fg = .None
+            bg = .None
+        }
+    }
+    if s.live && !out.is_empty() { out.push_str("\x1b[0m") }
+}
+
+priv fn parse(args: [str]) -> Option<Screen> {
+    if args.len() != 3 && args.len() != 5 { return .None }
+    let cols = std.num.parse_u64(args[0]) ?? 0
+    let rows = std.num.parse_u64(args[1]) ?? 0
+    if cols == 0 || cols > 1024 || rows == 0 || rows > 512 { return .None }
+    let mode: Mode = match args[2] {
+        "braille" => .Braille,
+        "blocks" => .Blocks,
+        "plain" => .Plain,
+        "rgba" => .Rgba,
+        _ => return .None,
+    }
+    let live = args.len() == 5
+    let left = if live { std.num.parse_u64(args[3]) ?? 65536 } else { 0 }
+    let top = if live { std.num.parse_u64(args[4]) ?? 65536 } else { 0 }
+    if left > 65535 || top > 65535 { return .None }
+    .Some(Screen { cols, rows, mode, live, left, top })
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let vector = args.len() > 0 && args[0] == "--vector"
+        let skip: u64 = if vector { 1 } else { 0 }
+        let .Some(s) = parse(args[skip..]) else {
+            std.sys.Stdio.eprintln("usage: bloodflow [--vector] COLS ROWS braille|blocks|plain|rgba [LEFT TOP]")
+            return 2
+        }
+        let size = s.cols * s.rows * 32
+        let prev: Vec<Cell> = []
+        let out = std.bytes.Bytes.new()
+        let input = std.bytes.Bytes.new()
+        loop {
+            if std.sys.Stdio.read_in(mut input)? == 0 { break }
+            let start: u64 = 0
+            while start < input.len() {
+                let offset = if vector { start + 4 } else { start }
+                if offset > input.len() { break }
+                let length = if vector {
+                    std.bytes.load_u32_le(input.view_of(), start).to_u64()
+                } else { size }
+                if length > 64 * 1024 * 1024 {
+                    std.sys.Stdio.eprintln("bloodflow: frame exceeds 64 MiB")
+                    return 1
+                }
+                if length > input.len() - offset { break }
+                let frame = input.view_of()[offset..offset + length]
+                out.clear()
+                if vector {
+                    let pixels = raster(2 * s.cols, 4 * s.rows, frame) catch {
+                        BadPacket {} => {
+                            std.sys.Stdio.eprintln("bloodflow: invalid vector packet")
+                            return 1
+                        }
+                    }
+                    render(s, pixels, mut prev, mut out)
+                } else {
+                    render(s, frame, mut prev, mut out)
+                }
+                if !out.is_empty() { std.sys.Stdio.write_out(out.view_of())? }
+                start = offset + length
+            }
+            if start != 0 { input.consume(start) }
+        }
+        if !input.is_empty() {
+            std.sys.Stdio.eprintln("bloodflow: truncated frame")
+            return 1
+        }
+        0
+    }
+}
+
+test "all 256 braille glyphs, including dot 7 and dot 8" {
+    let encoded = std.bytes.Bytes.new()
+    for mask in 0..256 {
+        let rgba: [u8; 32] = [0; 32]
+        for i in 0..8 {
+            if (mask.to_u8() & DOTS[i]) != 0 { rgba[i * 4] = 255 }
+            rgba[i * 4 + 3] = 255
+        }
+        let cell = sample(rgba, 0, 8, .Plain)
+        assert cell.dots == mask
+        glyph(mut encoded, cell, .Plain)
+    }
+    let text = encoded.to_str()?
+    let n: u32 = 0
+    for ch in text.chars() {
+        assert ch == (if n == 0 { 32 } else { 0x2800 + n })
+        n += 1
+    }
+    assert n == 256
+}
+
+test "two equal-energy hues survive the split" {
+    let rgba: [u8; 32] = [0; 32]
+    for i in 0..8 {
+        rgba[4 * i + (i / 4)] = 255
+        rgba[4 * i + 3] = 255
+    }
+    let red = Color { r: 255, g: 0, b: 0 }
+    let green = Color { r: 0, g: 255, b: 0 }
+    let cell = sample(rgba, 0, 8, .Braille)
+    assert cell.fg == red && cell.bg == green
+    assert cell.dots == 27
+    let block = sample(rgba, 0, 8, .Blocks)
+    assert block.fg == red && block.bg == green
+}
+
+test "live output skips unchanged cells and clears old ink" {
+    let s = Screen { cols: 2, rows: 2, mode: .Braille, live: true, left: 3, top: 5 }
+    let rgba: [u8; 128] = [0; 128]
+    let prev: Vec<Cell> = []
+    let out = std.bytes.Bytes.new()
+    render(s, rgba, mut prev, mut out)
+    assert !out.is_empty()
+    out.clear()
+    render(s, rgba, mut prev, mut out)
+    assert out.is_empty()
+    rgba[124] = 255
+    render(s, rgba, mut prev, mut out)
+    assert out.to_str()? == "\x1b[7;5H\x1b[48;2;0;0;0m\x1b[38;2;255;0;0m⢀\x1b[0m"
+    out.clear()
+    rgba[124] = 0
+    render(s, rgba, mut prev, mut out)
+    assert out.to_str()? == "\x1b[7;5H\x1b[48;2;0;0;0m \x1b[0m"
+}

@@ -1,0 +1,121 @@
+namespace bloodflow
+
+// Face outlines live on their visible polygon, not on independent lines
+// floating above it. Clip the original edges only: neither fan diagonals
+// nor edges introduced by near-plane clipping are part of the border.
+@derive(Copy)
+priv struct Outline { first: u64, end: u64, radius: f64, color: V3, alpha: f64 }
+
+priv fn border(mut bins: Bins, cam: Camera, a: u64, b: u64) {
+    let u = bins.vertices[a].p
+    let v = bins.vertices[b].p
+    let p = bins.vertices[a].v.pos
+    let q = bins.vertices[b].v.pos
+    let near = cam.focal * 0.9999
+    if cam.focal > 0.0 && (p.z > near || q.z > near) {
+        if p.z > near && q.z > near { return }
+        let pos = p.plus(q.minus(p).scale((near - p.z) / (q.z - p.z)))
+        pos.z = near
+        let cut = project(cam, Vertex { pos, normal: ZERO, base: ZERO })
+        if p.z > near { u = cut.p } else { v = cut.p }
+    }
+    bins.borders.push(Edge { a: u, b: v })
+}
+
+priv fn read_outlines(mut bins: Bins, cam: Camera, base: u64, n: u64, mut r: std.bytes.Reader) fails { BadPacket } {
+    let faces = word(mut r)?
+    let sides = word(mut r)?
+    let width = number(mut r)?
+    if sides < 3 || width <= 0.0 { fail BadPacket {} }
+    for _ in 0..faces {
+        let color = vec3(mut r)?
+        let alpha = number(mut r)?
+        if alpha < 0.0 || alpha > 1.0 { fail BadPacket {} }
+        let first = bins.borders.len()
+        let start = word(mut r)?
+        if start >= n { fail BadPacket {} }
+        let prev = base + start
+        for _ in 1..sides {
+            let next = word(mut r)?
+            if next >= n { fail BadPacket {} }
+            border(mut bins, cam, prev, base + next)
+            prev = base + next
+        }
+        border(mut bins, cam, prev, base + start)
+        bins.outlines.push(Outline { first, end: bins.borders.len(), radius: 0.5 * width * cam.sy, color, alpha })
+    }
+}
+
+// A half-open top-left rule. Reversing the winding reverses which edge
+// direction is inclusive. This avoids applying opacity twice on fan seams.
+@inline(always)
+priv fn owns(weight: simd<f64, 4>, a: Point, b: Point, inv: f64) -> simd<bool, 4> {
+    let forward = a.y < b.y || (a.y == b.y && a.x > b.x)
+    if forward == (inv > 0.0) { weight >= lanes(-1e-10) } else { weight > lanes(1e-10) }
+}
+
+@derive(Copy)
+priv struct Limit { depth: simd<f64, 4>, ids: simd<f64, 4> }
+priv struct Layers { pixels: Vec<Radiance> = [], limits: Vec<Limit> = [] }
+
+// Manim UVs start at the top-left texel edge. Filter straight sRGB like Manim's
+// mesh shader, then decode the result for lighting in linear space.
+priv fn texture_sample(mut sample: Vertex, texture: Texture) {
+    let style = Brush { start: 0, end: texture.pixels.len(), w: texture.w, h: texture.h }
+    let x = sample.base.x * texture.w.to_f64() - 0.5
+    let y = sample.base.y * texture.h.to_f64() - 0.5
+    let rgba = std.simd.f64x4.to_array(filtered(style, texture.pixels, x, y, 2, 0.0))
+    sample.base = V3 { x: linear(rgba[0]), y: linear(rgba[1]), z: linear(rgba[2]) }
+    sample.alpha *= rgba[3] / 255.0
+}
+
+// Depth peel only the affected tiles, front to back at each sample. Reuse
+// the existing visibility kernel. The previous (depth, submission) pair is
+// an exclusive ceiling. No fixed layer count or frame-sized fragment lists.
+priv fn peel(scene: SceneData, tile: u64, ox: u64, oy: u64, offset: Point, mut hits: Vec<Winners>, mut layers: Layers) {
+    let open = Limit { depth: lanes(1e40), ids: lanes(0.0) }
+    if layers.pixels.is_empty() {
+        layers.pixels = Vec.filled<Radiance>(TILE * TILE, DARK)
+        layers.limits = Vec.filled<Limit>(hits.len(), open)
+    }
+    for i in 0..layers.pixels.len() { layers.pixels[i] = DARK }
+    for k in 0..hits.len() { layers.limits[k] = Limit { depth: lanes(1e40), ids: lanes(0.0) } }
+    let ids = scene.bins.lists[tile]
+    for _ in 0..ids.len() {
+        for k in 0..hits.len() { hits[k] = new_miss() }
+        for id in ids { visibility(mut hits, id, scene.bins, ox, oy, offset, layers.limits) }
+        let more = false
+        for k in 0..hits.len() {
+            let hit = hits[k]
+            let ceiling: [f64; 4] = [-1e40; 4]
+            for j in 0..4 {
+                let id = std.simd.f64x4.lane(hit.ids, j).to_u64()
+                if id == 0 { continue }
+                let i = k * 4 + j
+                let mat = scene.bins.primitives[id - 1].material
+                let sample = interpolate(scene.bins, hit, id, j)
+                if mat.texture != 0 { texture_sample(mut sample, scene.bins.textures[mat.texture.to_u64() - 1]) }
+                let alpha = sample.alpha.clamp(0.0, 1.0)
+                let rgb = shade(scene.cam, scene.lights, mat, sample).scale(alpha)
+                if mat.outline != 0 {
+                    let outline = scene.bins.outlines[mat.outline - 1]
+                    let pt = Point { x: (ox + i % TILE).to_f64() + offset.x, y: (oy + i / TILE).to_f64() + offset.y }
+                    let d: f64 = 1e80
+                    for e in scene.bins.borders[outline.first..outline.end] { d = d.min(distance2(pt, e.a, e.b)) }
+                    let stroke = (outline.radius + 0.5 - d.sqrt()).clamp(0.0, 1.0) * outline.alpha
+                    rgb = outline.color.scale(stroke).plus(rgb.scale(1.0 - stroke))
+                    alpha += (1.0 - alpha) * stroke
+                }
+                let front = layers.pixels[i]
+                let through = 1.0 - front.coverage
+                layers.pixels[i] = Radiance { rgb: front.rgb.plus(rgb.scale(through)), coverage: front.coverage + alpha * through }
+                if layers.pixels[i].coverage < 1.0 {
+                    ceiling[j] = std.simd.f64x4.lane(hit.depth, j)
+                    more = true
+                }
+            }
+            layers.limits[k] = Limit { depth: std.simd.f64x4.from_array(ceiling), ids: hit.ids }
+        }
+        if !more { break }
+    }
+}

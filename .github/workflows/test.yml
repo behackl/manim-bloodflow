@@ -1,0 +1,43 @@
+name: Installed wheel
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      BLOOD_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libcairo2-dev libpango1.0-dev
+          python -m pip install uv ruff
+          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tar.gz"
+          echo "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  $RUNNER_TEMP/blood.tar.gz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/compiler"
+          tar xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/compiler"
+      - name: Check and build from sdist
+        run: |
+          export PATH="$RUNNER_TEMP/compiler:$PATH"
+          ruff check
+          ruff format --check
+          (cd blood && blood check && blood lint && blood test --release)
+          uv build
+      - name: Test installation without compiler
+        run: |
+          uv venv --python 3.12
+          wheel=$(realpath dist/*-linux_x86_64.whl)
+          uv pip install "manim-bloodflow[host] @ file://$wheel" pytest
+          uv pip check
+          .venv/bin/python -m pytest -q
+          .venv/bin/bloodflow play --at 3 --cols 60
+          .venv/bin/bloodflow play examples/knot.py Trefoil --last

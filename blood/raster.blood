@@ -1,0 +1,808 @@
+namespace bloodflow
+
+// A pixel here is one Braille dot, not one character. All curve and paint
+// coordinates have already been projected into this grid by the scene camera.
+@derive(Copy)
+pub struct Point { x: f64, y: f64 }
+
+priv fn mid(a: Point, b: Point) -> Point {
+    Point { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }
+}
+
+priv fn projection(p: Point, a: Point, b: Point) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    if len2 == 0.0 { return 0.0 }
+    (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0)
+}
+
+priv fn distance2(p: Point, a: Point, b: Point) -> f64 {
+    let t = projection(p, a, b)
+    let x = p.x - a.x - t * (b.x - a.x)
+    let y = p.y - a.y - t * (b.y - a.y)
+    x * x + y * y
+}
+
+@derive(Copy)
+priv struct Edge { a: Point, b: Point, fill_only: bool = false, owner: u16 = 0 }
+@derive(Copy)
+priv struct BadPacket {}
+priv const MAX_PATH_EDGES: u64 = 1_000_000
+
+// De Casteljau subdivision. Measuring distance to the finite chord also
+// catches loops, coincident anchors and collinear curves that double back.
+priv fn flatten(mut edges: Vec<Edge>, a: Point, b: Point, c: Point, d: Point, depth: u64) fails { BadPacket } {
+    if edges.len() >= MAX_PATH_EDGES { fail BadPacket {} }
+    if depth == 12 || (distance2(b, a, d) <= 0.01 && distance2(c, a, d) <= 0.01) {
+        if a.x != d.x || a.y != d.y { edges.push(Edge { a, b: d }) }
+        return
+    }
+    let ab = mid(a, b)
+    let bc = mid(b, c)
+    let cd = mid(c, d)
+    let abc = mid(ab, bc)
+    let bcd = mid(bc, cd)
+    let pivot = mid(abc, bcd)
+    flatten(mut edges, a, ab, abc, pivot, depth + 1)?
+    flatten(mut edges, pivot, bcd, cd, d, depth + 1)?
+}
+
+// Reuse a single scanline for the whole frame. Fills only need crossings;
+// strokes also need a mask to union overlapping round caps before blending.
+priv struct Grid {
+    w: u64, h: u64, left: u64, top: u64, right: u64, bottom: u64,
+    origin: u64 = 0, queue: bool = false, commands: Vec<Command> = [], queue_size: u64 = 0,
+    shared: bool = false, joint: Joint = Joint {}, stacks: Vec<Vec<Inside>> = [],
+    active: Vec<u64>, hits: Vec<Hit>, scratch: Vec<Hit> = [], coverage: Vec<f64>, runs: Vec<Run>, rows: Rows = Rows {},
+}
+
+priv fn grid(w: u64, h: u64) -> Grid {
+    Grid { w, h, left: 0, top: 0, right: w, bottom: h, active: [], hits: [], coverage: Vec.filled<f64>(w, 0.0), runs: [] }
+}
+
+priv fn clip(x: f64, limit: u64) -> u64 { x.clamp(0.0, limit.to_f64()).to_u64() }
+
+// Edges are sorted by their top once, and shared across all three paints.
+priv fn scan(mut g: Grid, mut dst: [u8], edges: [Edge], width: f64, paint: Paint) {
+    if edges.is_empty() { return }
+    let reach = if width > 0.0 { 0.5 * (width + 1.0) } else { 0.0 }
+    let first = edges[0]
+    let y = std.num.max(g.top, clip(first.a.y.min(first.b.y) - reach, g.h))
+    let next: u64 = 0
+    g.rows.end = 0
+    g.active.clear()
+    while y < g.bottom {
+        let py = y.to_f64()
+        let live: u64 = 0
+        for i in 0..g.active.len() {
+            let id = g.active[i]
+            let e = edges[id]
+            if e.a.y.max(e.b.y) + reach > py {
+                g.active[live] = id
+                live += 1
+            }
+        }
+        g.active.truncate(live)
+        while next < edges.len() {
+            let e = edges[next]
+            if e.a.y.min(e.b.y) - reach >= py + 1.0 { break }
+            if e.a.y.max(e.b.y) + reach > py { g.active.push(next) }
+            next += 1
+        }
+        if g.active.is_empty() {
+            if next == edges.len() { break }
+            let e = edges[next]
+            y = std.num.max(y + 1, clip(e.a.y.min(e.b.y) - reach, g.h))
+            continue
+        }
+        if width > 0.0 { stroke_row(mut g, mut dst, edges, y, width, reach, paint) }
+        else { fill_row(mut g, mut dst, edges, y, paint) }
+        y += 1
+    }
+}
+
+@derive(Copy)
+priv struct Run { start: u64, end: u64 }
+
+// Four sample centres at a time. Project onto the finite segment and keep
+// maximum coverage, not a sum: intersections and round caps only blend once.
+priv fn segment(mut mask: [f64], start: u64, end: u64, py: f64, a: Point, b: Point, reach: f64, width: f64) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    let x = start
+    let vx = std.simd.f64x4.splat(dx)
+    let vy = std.simd.f64x4.splat(dy)
+    let sy = std.simd.f64x4.splat(py - a.y)
+    let limit = std.simd.f64x4.splat(width.min(1.0))
+    let centers = std.simd.f64x4.from_array([0.5, 1.5, 2.5, 3.5])
+    // Coverage is a maximum, so a last overlapping SIMD block is safe.
+    // Most steep strokes cover just 5–9 samples in any row.
+    if end - start >= 4 {
+        loop {
+            let sx = std.simd.f64x4.splat(x.to_f64()) + centers - std.simd.f64x4.splat(a.x)
+            let t = std.simd.f64x4.clamp((sx * vx + sy * vy) / std.simd.f64x4.splat(len2), 0.0, 1.0)
+            let rx = sx - t * vx
+            let ry = sy - t * vy
+            let amount = std.simd.f64x4.splat(reach) - std.simd.f64x4.sqrt(rx * rx + ry * ry)
+            let old = std.simd.f64x4.load_slice(mask, x)
+            std.simd.f64x4.store_slice(std.simd.f64x4.max(old, std.simd.f64x4.min(amount, limit)), mut mask, x)
+            if x + 4 == end { return }
+            x = std.num.min(x + 4, end - 4)
+        }
+    }
+    for i in x..end {
+        let p = Point { x: i.to_f64() + 0.5, y: py }
+        let amount = (reach - distance2(p, a, b).sqrt()).min(width).min(1.0)
+        mask[i] = mask[i].max(amount)
+    }
+}
+
+priv fn stroke_row(mut g: Grid, mut dst: [u8], edges: [Edge], y: u64, width: f64, reach: f64, paint: Paint) {
+    let py = y.to_f64() + 0.5
+    for id in g.active {
+        let e = edges[id]
+        if e.fill_only { continue }
+        let a = e.a
+        let b = e.b
+        let x0 = a.x.min(b.x) - reach
+        let x1 = a.x.max(b.x) + reach
+        if a.y != b.y {
+            let slope = (b.x - a.x) / (b.y - a.y)
+            let center = a.x + (py - a.y) * slope
+            let span = reach * (1.0 + slope * slope).sqrt()
+            x0 = x0.max(center - span)
+            x1 = x1.min(center + span)
+        }
+        let start = std.num.max(g.left, clip((x0 - 0.5).ceil(), g.right))
+        let end = clip((x1 - 0.5).ceil(), g.right)
+        if start >= end { continue }
+        segment(mut g.coverage, start, end, py, a, b, reach, width)
+        if !g.runs.is_empty() {
+            let k = g.runs.len() - 1
+            let prev = g.runs[k]
+            if start <= prev.end && end >= prev.start {
+                g.runs[k] = Run { start: std.num.min(start, prev.start), end: std.num.max(end, prev.end) }
+                continue
+            }
+        }
+        g.runs.push(Run { start, end })
+    }
+    let row = (y - g.origin) * g.w
+    let opaque = solid_color(paint) && paint.pixels[3] == 255
+    for run in g.runs {
+        for x in run.start..run.end {
+            let cov = g.coverage[x]
+            if cov <= 0.0 { continue }
+            if opaque && cov == 1.0 {
+                std.bytes.store_u32_le_slice(mut dst, 4 * (row + x), std.bytes.load_u32_le(paint.pixels, 0))
+            } else {
+                pixel(mut dst, paint, row + x, x, y, cov)
+            }
+            g.coverage[x] = 0.0
+        }
+    }
+    g.runs.clear()
+}
+
+@derive(Copy)
+priv struct Hit { x: f64, winding: i32, sub: u16, owner: u16 = 0 }
+
+// Keep sorted unique heights; the last cut is the row bottom.
+priv fn split_band(mut cuts: [f64], count: u64, h: f64) -> u64 {
+    let i: u64 = 1
+    while cuts[i] < h { i += 1 }
+    if cuts[i] == h { return count }
+    let j = count
+    while j >= i { cuts[j + 1] = cuts[j]; j -= 1 }
+    cuts[i] = h
+    count + 1
+}
+
+// A rectilinear row only changes winding at vertex heights. Integrate
+// those bands exactly, including narrow strips between sample centres.
+priv fn row_bands(mut cuts: [f64], active: [u64], edges: [Edge], top: f64, shared: bool) -> u64 {
+    let first = edges[active[0]]
+    let lo = first.a.y.min(first.b.y).max(top)
+    let hi = lo
+    let count: u64 = 1
+    let step: f64 = 1.0
+    // Up to seven regular cuts in addition to the vertex bands.
+    let limit: u64 = if shared { 16 } else { 8 }
+    // May add both endpoints before noticing overflow.
+    let vertices: [f64; 19] = [0.0; 19]
+    vertices[1] = top + 1.0
+    for id in active {
+        let e = edges[id]
+        if e.a.y == e.b.y { continue }
+        hi = hi.max(e.a.y).max(e.b.y)
+        if count > limit {
+            if hi >= top + 1.0 { break }
+            continue
+        }
+        if e.a.x != e.b.x {
+            // Shallow edges sweep across the most pixels in one row.
+            let shallow = (e.a.x - e.b.x).abs() > (e.a.y - e.b.y).abs()
+            step = step.min(if shallow { 0.125 } else { 0.25 })
+        }
+        for h in [e.a.y, e.b.y] {
+            if h <= top || h >= top + 1.0 { continue }
+            count = split_band(mut vertices, count, h)
+        }
+    }
+    if count > limit {
+        // Bound work on dense paths; sample only the occupied height.
+        let stride = (hi.min(top + 1.0) - lo) / limit.to_f64()
+        for i in 0..=limit { cuts[i] = lo + i.to_f64() * stride }
+        return limit
+    }
+    // Merge regular heights with the vertex cuts instead of replacing
+    // them: otherwise a neighbouring slope can erase a thin strip.
+    let next = top + step
+    let out: u64 = 0
+    cuts[0] = top
+    for k in 1..=count {
+        let h = vertices[k]
+        while next < h { out += 1; cuts[out] = next; next += step }
+        if next == h { next += step }
+        out += 1
+        cuts[out] = h
+    }
+    out
+}
+
+priv fn sort_bin(mut hits: [Hit]) {
+    // Tiny, mostly ordered lists dominate dots and glyphs; bound the
+    // insertion sort so dense self-intersecting paths still scale.
+    if hits.len() <= 64 {
+        for i in 1..hits.len() {
+            let h = hits[i]
+            let j = i
+            while j > 0 && hits[j - 1].x > h.x {
+                hits[j] = hits[j - 1]
+                j -= 1
+            }
+            hits[j] = h
+        }
+    } else {
+        hits.sort_by { a, b =>
+            if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal }
+        }
+    }
+}
+
+// Group crowded rows into narrow x bins. Scatter stably so equal
+// crossings stay in the same order as in the direct sort.
+priv fn sort_hits(mut hits: Vec<Hit>, mut scratch: Vec<Hit>, width: u64) {
+    if hits.len() <= 64 { sort_bin(mut hits); return }
+    let ends: [u64; 256] = [0; 256]
+    // x is already clipped to [0, width], including the right endpoint.
+    let scale = 255.0 / width.to_f64()
+    for h in hits { ends[(h.x * scale).to_u32().to_u64()] += 1 }
+    let start: u64 = 0
+    for i in 0..256 {
+        let n = ends[i]
+        ends[i] = start
+        start += n
+    }
+    while scratch.len() < hits.len() { scratch.push(hits[0]) }
+    for h in hits {
+        let i = (h.x * scale).to_u32().to_u64()
+        scratch[ends[i]] = h
+        ends[i] += 1
+    }
+    start = 0
+    for end in ends {
+        if end > start + 1 { sort_bin(mut scratch[start..end]) }
+        start = end
+    }
+    scratch.truncate(hits.len())
+    std.mem.swap(mut hits, mut scratch)
+}
+
+priv fn fill_row(mut g: Grid, mut dst: [u8], edges: [Edge], y: u64, paint: Paint) {
+    let cuts: [f64; 24] = [0.0; 24]
+    let count = row_bands(mut cuts, g.active, edges, y.to_f64(), !paint.colors.is_empty())
+    // Sort all crossings together. Between two crossings coverage is
+    // constant: emit whole runs and integrate just the boundary pixels.
+    g.hits.clear()
+    let left_bound = g.left.to_f64()
+    let right_bound = g.right.to_f64()
+    for id in g.active {
+        let a = edges[id].a
+        let b = edges[id].b
+        let winding: i32 = if b.y > a.y { 1 } else { -1 }
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        for sub in 0..count {
+            let py = (cuts[sub] + cuts[sub + 1]) * 0.5
+            if (a.y > py) == (b.y > py) { continue }
+            let x = a.x + (py - a.y) * dx / dy
+            g.hits.push(Hit { x: x.clamp(left_bound, right_bound), winding, sub: sub.to_u16(), owner: edges[id].owner })
+        }
+    }
+    sort_hits(mut g.hits, mut g.scratch, g.w)
+    if !paint.colors.is_empty() {
+        joint_row(mut g, mut dst, y, cuts, paint.colors)
+        return
+    }
+    let winding: [i32; 15] = [0; 15]
+    let coverage = 0.0
+    let area = 0.0
+    let prev = 0.0
+    let left = g.left
+    let row = (y - g.origin) * g.w
+    for hit in g.hits {
+        let right = hit.x.to_u32().to_u64()
+        if right == left {
+            area += (hit.x - prev) * coverage
+        } else {
+            area += ((left + 1).to_f64() - prev) * coverage
+            if area > 0.0 { pixel(mut dst, paint, row + left, left, y, area.min(1.0)) }
+            if coverage > 0.0 && left + 1 < right {
+                let style = paint.style
+                if coverage == 1.0 && right - left > 32 && style.w > 0 && style.filter != 0
+                    && style.u.y == 0.0 && style.v.x == 0.0 {
+                    grid_span(mut g.rows, mut dst, paint, row, left + 1, right, y)
+                } else {
+                    span(mut dst, paint, row, left + 1, right, y, coverage)
+                }
+            }
+            area = (hit.x - right.to_f64()) * coverage
+            left = right
+        }
+        prev = hit.x
+        let sub = hit.sub.to_u64()
+        let weight = cuts[sub + 1] - cuts[sub]
+        if winding[sub] == 0 { coverage += weight }
+        winding[sub] += hit.winding
+        if winding[sub] == 0 { coverage -= weight }
+    }
+    if area > 0.0 && left < g.right { pixel(mut dst, paint, row + left, left, y, area.min(1.0)) }
+}
+
+priv fn word(mut r: std.bytes.Reader) -> u64 fails { BadPacket } {
+    let .Some(n) = r.u32_le() else { fail BadPacket {} }
+    n.to_u64()
+}
+
+priv fn number(mut r: std.bytes.Reader) -> f64 fails { BadPacket } {
+    let .Some(bits) = r.u32_le() else { fail BadPacket {} }
+    let value = std.f32.from_bits(bits).to_f64()
+    if !value.is_finite() { fail BadPacket {} }
+    value
+}
+
+priv fn point(mut r: std.bytes.Reader) -> Point fails { BadPacket } {
+    let x = number(mut r)?
+    let y = number(mut r)?
+    Point { x, y }
+}
+
+priv fn raster(w: u64, h: u64, packet: [u8]) -> Vec<u8> fails { BadPacket } {
+    let rgba = Vec.filled<u8>(w * h * 4, 0)
+    raster_into(w, h, packet, mut rgba)?
+    move rgba
+}
+
+priv fn raster_into(w: u64, h: u64, packet: [u8], mut dst: [u8]) fails { BadPacket } {
+    let r = std.bytes.Reader.new(packet)
+    let .Some(magic) = r.take(4) else { fail BadPacket {} }
+    let meshes = magic.eq("BFM3")
+    if !meshes && !magic.eq("BFC1") { fail BadPacket {} }
+    let .Some(bg) = r.take(4) else { fail BadPacket {} }
+    background(mut dst, bg)
+    let g = grid(w, h)
+    if meshes {
+        let layers = word(mut r)?
+        for _ in 0..layers {
+            let scene = mesh_layer(mut g, mut dst, mut r)?
+            resolve(scene, mut dst, g)
+        }
+    }
+    paths(mut g, mut dst, packet[r.pos()..])?
+}
+
+priv fn sort_edges(mut edges: Vec<Edge>) {
+    edges.sort_by { u, v =>
+        let top = u.a.y.min(u.b.y)
+        let other = v.a.y.min(v.b.y)
+        if top < other { .Less } else if top > other { .Greater } else { .Equal }
+    }
+}
+
+priv fn double(mut r: std.bytes.Reader) -> f64 fails { BadPacket } {
+    let .Some(bits) = r.u64_le() else { fail BadPacket {} }
+    std.f64.from_bits(bits)
+}
+
+// Fast packet for solid, unlit, in-scene fills. Receive contiguous Manim
+// (x,y,z) doubles, so Python need not slice, split and project each glyph.
+// Compare joins in world units, then match the usual packet's f32 rounding.
+priv fn flat_point(p: Point, scale: Point, offset: Point) -> Point fails { BadPacket } {
+    let x = (p.x * scale.x + offset.x).to_f32().to_f64()
+    let y = (p.y * scale.y + offset.y).to_f32().to_f64()
+    if !x.is_finite() || !y.is_finite() { fail BadPacket {} }
+    Point { x, y }
+}
+
+// A path is flattened once. Workers read the ordered command list and the
+// original packet, sharing neither a coverage mask nor any writable pixels.
+priv const BAND_HEIGHT: u64 = 32
+priv const MAX_QUEUED_ITEMS: u64 = 2_000_000
+priv const MAX_COMMANDS: u64 = 65536
+priv enum Command { Path(PathDraw), Points(Vec<Vec<Stamp>>) }
+priv struct PathDraw {
+    edges: Vec<Edge>, colors: Vec<simd<f64, 4>> = [], width: f64, style: Brush, a: Point, b: Point,
+    top: f64, bottom: f64,
+}
+
+// A point may straddle a band boundary. Bin its clipped rectangle into
+// both bands, preserving the original source-over order in each one.
+@derive(Copy)
+priv struct Stamp { left: u64, right: u64, top: u64, bottom: u64, rgba: u32 }
+
+priv fn stamp(g: Grid, mut dst: [u8], p: Stamp) {
+    for y in std.num.max(p.top, g.top)..std.num.min(p.bottom, g.bottom) {
+        let row = (y - g.origin) * g.w
+        if p.rgba >> 24 == 255 { solid(mut dst, row + p.left, row + p.right, p.rgba) }
+        else { translucent(mut dst, row + p.left, row + p.right, p.rgba) }
+    }
+}
+
+priv fn point_set(mut g: Grid, mut dst: [u8], mut r: std.bytes.Reader) fails { BadPacket } {
+    let n = word(mut r)?
+    let side = word(mut r)?
+    if side == 0 { fail BadPacket {} }
+    let shift = ((side - 1) / 2).to_f64()
+    let bands: Vec<Vec<Stamp>> = []
+    if g.queue {
+        let count = (g.h + BAND_HEIGHT - 1) / BAND_HEIGHT
+        g.queue_size += count
+        if g.queue_size <= MAX_QUEUED_ITEMS {
+            for _ in 0..count { bands.push([]) }
+        }
+    }
+    for _ in 0..n {
+        let x = number(mut r)?.floor() - shift
+        let y = number(mut r)?.floor() - shift
+        let .Some(rgba) = r.u32_le() else { fail BadPacket {} }
+        let left = std.num.max(g.left, clip(x, g.w))
+        let right = clip(x + side.to_f64(), g.right)
+        let top = std.num.max(g.top, clip(y, g.h))
+        let bottom = clip(y + side.to_f64(), g.bottom)
+        if left >= right || top >= bottom { continue }
+        let p = Stamp { left, right, top, bottom, rgba }
+        if !g.queue { stamp(g, mut dst, p); continue }
+        for row in top / BAND_HEIGHT..=(bottom - 1) / BAND_HEIGHT {
+            g.queue_size += 1
+            if g.queue_size > MAX_QUEUED_ITEMS { break }
+            bands[row].push(p)
+        }
+    }
+    if g.queue && g.queue_size <= MAX_QUEUED_ITEMS && g.commands.len() < MAX_COMMANDS {
+        g.commands.push(.Points(move bands))
+    }
+}
+
+priv fn submit_path(mut g: Grid, mut dst: [u8], edges: [Edge], width: f64, paint: Paint) {
+    if edges.is_empty() { return }
+    if g.shared {
+        if width == 0.0 && solid_color(paint) {
+            // The same limits split groups in serial and queued replay.
+            if g.joint.edges.len() + edges.len() > MAX_QUEUED_ITEMS || g.joint.colors.len() >= MAX_COMMANDS {
+                flush_joint(mut g, mut dst)
+            }
+            add_joint(mut g.joint, edges, paint)
+            return
+        }
+        flush_joint(mut g, mut dst)
+    }
+    if !g.queue {
+        scan(mut g, mut dst, edges, width, paint)
+        return
+    }
+    // Bound the extra storage of queued draws as well as a single path.
+    g.queue_size += edges.len()
+    if g.queue_size > MAX_QUEUED_ITEMS || g.commands.len() >= MAX_COMMANDS { return }
+    let reach = if width > 0.0 { 0.5 * (width + 1.0) } else { 0.0 }
+    let top = edges[0].a.y.min(edges[0].b.y) - reach
+    let bottom = top
+    for e in edges { bottom = bottom.max(e.a.y).max(e.b.y) }
+    g.commands.push(.Path(PathDraw { edges: edges.to_vec(), width, style: paint.style.to_owned(), a: paint.a, b: paint.b, top, bottom: bottom + reach }))
+}
+
+priv fn parallel_paths(w: u64, h: u64, mut dst: [u8], packet: [u8], bg: [u8]) needs { std.tasks.Tasks } fails { BadPacket } {
+    let plan = grid(w, h)
+    plan.queue = true
+    paths(mut plan, mut dst, packet)?
+    if plan.queue_size > MAX_QUEUED_ITEMS || plan.commands.len() >= MAX_COMMANDS {
+        // No writes have occurred yet. Avoid rejecting an otherwise valid
+        // frame just because keeping its complete draw list is too costly.
+        plan.commands.clear()
+        plan.queue = false
+        background(mut dst, bg)
+        paths(mut plan, mut dst, packet)?
+        return
+    }
+    let height = BAND_HEIGHT
+    std.tasks.par_for_chunks_mut(mut dst, 4 * w * height) { row, mut part =>
+        background(mut part, bg)
+        let local = grid(w, h)
+        local.origin = row * height
+        local.top = local.origin
+        local.bottom = std.num.min(local.top + height, h)
+        for command in plan.commands {
+            match command {
+                .Path(cmd) => {
+                    if cmd.bottom <= local.top.to_f64() || cmd.top >= local.bottom.to_f64() { continue }
+                    let pixels = packet[cmd.style.start..cmd.style.end]
+                    scan(mut local, mut part, cmd.edges, cmd.width, Paint { style: cmd.style, pixels, a: cmd.a, b: cmd.b, colors: cmd.colors })
+                }
+                .Points(bands) => {
+                    for p in bands[row] { stamp(local, mut part, p) }
+                }
+            }
+        }
+    }
+}
+
+priv fn flat_fill(mut g: Grid, mut dst: [u8], mut edges: Vec<Edge>, packet: [u8], mut r: std.bytes.Reader) fails { BadPacket } {
+    let count = word(mut r)?
+    let sx = double(mut r)?
+    let sy = double(mut r)?
+    let ox = double(mut r)?
+    let oy = double(mut r)?
+    let tolerance = double(mut r)?
+    let scale = Point { x: sx, y: sy }
+    let offset = Point { x: ox, y: oy }
+    let rgba = r.pos()
+    let .Some(_) = r.skip(4) else { fail BadPacket {} }
+    let .Some(data) = r.take(count * 96) else { fail BadPacket {} }
+    let raw = std.bytes.Reader.new(data)
+    let start = offset
+    let last = offset
+    let from = offset
+    edges.clear()
+    for i in 0..count {
+        let p: [Point; 4] = [offset; 4]
+        for j in 0..4 {
+            let x = double(mut raw)?
+            let y = double(mut raw)?
+            let z = double(mut raw)?
+            // display_points drops the entire path on non-finite input.
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() { return }
+            p[j] = Point { x, y }
+        }
+        if i == 0 || (last.x - p[0].x).abs() > tolerance + 1e-5 * p[0].x.abs()
+            || (last.y - p[0].y).abs() > tolerance + 1e-5 * p[0].y.abs() {
+            if from.y != start.y { edges.push(Edge { a: from, b: start, fill_only: true }) }
+            start = flat_point(p[0], scale, offset)?
+            from = start
+        }
+        last = p[3]
+        let b = flat_point(p[1], scale, offset)?
+        let c = flat_point(p[2], scale, offset)?
+        let to = flat_point(last, scale, offset)?
+        flatten(mut edges, from, b, c, to, 0)?
+        from = to
+    }
+    if from.y != start.y { edges.push(Edge { a: from, b: start, fill_only: true }) }
+    if !g.shared { sort_edges(mut edges) }
+    let style = Brush { start: rgba, end: rgba + 4 }
+    submit_path(mut g, mut dst, edges, 0.0, Paint { style, pixels: packet[rgba..rgba + 4], a: offset, b: offset })
+}
+
+priv fn paths(mut g: Grid, mut dst: [u8], packet: [u8]) fails { BadPacket } {
+    let r = std.bytes.Reader.new(packet)
+    let edges: Vec<Edge> = []
+    // Fields are indices into this packet, never persistent native handles.
+    let fields: Vec<Brush> = []
+    while r.remaining() > 0 {
+        let contours = word(mut r)?
+        if contours == 0xfffffffb { g.shared = true; continue }
+        if contours == 0xfffffffd {
+            if g.shared { flush_joint(mut g, mut dst) }
+            point_set(mut g, mut dst, mut r)?
+            continue
+        }
+        if contours == 0xfffffffe {
+            let field = brush(mut r, fields)?
+            if field.w == 0 { fail BadPacket {} }
+            fields.push(move field)
+            continue
+        }
+        if contours == 0xffffffff {
+            flat_fill(mut g, mut dst, mut edges, packet, mut r)?
+            continue
+        }
+        let under = Stroke {}
+        let over = Stroke {}
+        if contours == 0xfffffffc {
+            let .Some(styles) = r.take(4) else { fail BadPacket {} }
+            for code in styles { if code > 2 { fail BadPacket {} } }
+            under.cap = styles[0]
+            under.join = styles[1]
+            over.cap = styles[2]
+            over.join = styles[3]
+            contours = word(mut r)?
+        }
+        let back_width = number(mut r)?
+        let width = number(mut r)?
+        let a = point(mut r)?
+        let b = point(mut r)?
+        let back = brush(mut r, fields)?
+        let interior = brush(mut r, fields)?
+        let outline = brush(mut r, fields)?
+        edges.clear()
+        for _ in 0..contours {
+            let begin = edges.len()
+            let count = word(mut r)?
+            let start = point(mut r)?
+            let from = start
+            let head = start
+            let tail = start
+            for _ in 0..count {
+                let c1 = point(mut r)?
+                let c2 = point(mut r)?
+                let to = point(mut r)?
+                let previous = edges.len()
+                flatten(mut edges, from, c1, c2, to, 0)?
+                // Ignore collapsed cubics. The first distinct control point
+                // gives the limiting tangent even if the derivative vanishes.
+                if edges.len() != previous {
+                    if previous == begin { head = handle(from, c1, c2, to) }
+                    tail = handle(to, c2, c1, from)
+                }
+                from = to
+            }
+            under.contour(edges[begin..], back_width, head, tail)?
+            over.contour(edges[begin..], width, head, tail)?
+            // Open contours close for filling only.
+            if from.y != start.y { edges.push(Edge { a: from, b: start, fill_only: true }) }
+        }
+        // Styled strokes sort their own outlines, not the centerline.
+        if interior.end > interior.start || (back_width > 0.0 && !under.styled()) || (width > 0.0 && !over.styled()) {
+            sort_edges(mut edges)
+        }
+        if back.end > back.start && back_width > 0.0 {
+            under.submit(mut g, mut dst, edges, back_width, Paint { style: back, pixels: packet[back.start..back.end], a, b })
+        }
+        if interior.end > interior.start {
+            submit_path(mut g, mut dst, edges, 0.0, Paint { style: interior, pixels: packet[interior.start..interior.end], a, b })
+        }
+        if outline.end > outline.start && width > 0.0 {
+            over.submit(mut g, mut dst, edges, width, Paint { style: outline, pixels: packet[outline.start..outline.end], a, b })
+        }
+    }
+    if g.shared { flush_joint(mut g, mut dst); g.shared = false }
+}
+
+test "adaptive flattening preserves loops and keeps lines cheap" {
+    let a = Point { x: 0.0, y: 0.0 }
+    let b = Point { x: 8.0, y: 0.0 }
+    let c = Point { x: 0.0, y: 8.0 }
+    let edges: Vec<Edge> = []
+    flatten(mut edges, a, a, b, b, 0)?
+    assert edges.len() == 1
+    edges.clear()
+    flatten(mut edges, a, b, c, a, 0)?
+    assert edges.len() > 4
+    sort_edges(mut edges)
+    let g = grid(8, 8)
+    let dst = Vec.filled<u8>(256, 0)
+    let style = Brush { start: 0, end: 4 }
+    scan(mut g, mut dst, edges, 0.0, Paint { style, pixels: b"\xff\xff\xff\xff", a, b })
+    assert dst[4 * 9] == 255
+    assert dst[4 * 63] == 0
+}
+
+test "winding holes, off-screen clipping and fractional coverage" {
+    let outer = Edge { a: Point { x: -40.0, y: -3.0 }, b: Point { x: -40.0, y: 9.0 } }
+    let right = Edge { a: Point { x: 10.0, y: 9.0 }, b: Point { x: 10.0, y: -3.0 } }
+    let hole = Edge { a: Point { x: 1.25, y: 3.0 }, b: Point { x: 1.25, y: 1.0 } }
+    let end = Edge { a: Point { x: 3.0, y: 1.0 }, b: Point { x: 3.0, y: 3.0 } }
+    let g = grid(4, 4)
+    let dst = Vec.filled<u8>(64, 0)
+    let style = Brush { start: 0, end: 4 }
+    let paint = Paint { style, pixels: b"\xff\xff\xff\xff", a: outer.a, b: outer.b }
+    scan(mut g, mut dst, [outer, right, hole, end], 0.0, paint)
+    assert dst[8] == 255 && dst[20] == 64
+    assert dst[24] == 0 && dst[28] == 255
+}
+
+test "translucent gradient strokes composite only once at joins" {
+    let a = Point { x: 0.5, y: 0.5 }
+    let b = Point { x: 2.5, y: 0.5 }
+    let e = Edge { a, b }
+    let g = grid(3, 2)
+    let dst = Vec.filled<u8>(24, 0)
+    let style = Brush { start: 0, end: 8 }
+    let paint = Paint { style, pixels: b"\xff\x00\x00\x80\x00\x00\xff\x80", a, b }
+    scan(mut g, mut dst, [e, e], 1.0, paint)
+    assert dst[0] == 128 && dst[10] == 128
+    assert dst[4] == 64 && dst[6] == 64
+    assert dst[12] == 0 && g.runs.is_empty()
+    assert g.coverage[0] == 0.0
+}
+
+test "reject incomplete paths and non-finite packet coordinates" {
+    assert (try raster(2, 4, b"BFC1\0\0\0\0\x01")).is_err()
+    assert (try raster(2, 4, b"BFC1\0\0\0\0\x01\0\0\0\0\0\x80\x7f")).is_err()
+}
+
+test "overlapping stroke runs use the union and reset coverage across empty rows" {
+    let a = Point { x: -3.0, y: 1.0 }
+    let b = Point { x: 21.5, y: 3.25 }
+    let c = Point { x: 7.5, y: 3.25 }
+    let d = Point { x: 7.5, y: 9.5 }
+    let e = Point { x: 35.5, y: 9.5 }
+    let edges = [Edge { a, b }, Edge { a: b, b: c }, Edge { a: d, b: e }]
+    let g = grid(29, 11)
+    let dst = Vec.filled<u8>(29 * 11 * 4, 0)
+    let style = Brush { start: 0, end: 4 }
+    let paint = Paint { style, pixels: b"\xff\xff\xff\x80", a, b }
+    scan(mut g, mut dst, edges, 2.5, paint)
+    for y in 0..11 {
+        for x in 0..29 {
+            let p = Point { x: x.to_f64() + 0.5, y: y.to_f64() + 0.5 }
+            let amount: f64 = 0.0
+            for edge in edges { amount = amount.max(1.75 - distance2(p, edge.a, edge.b).sqrt()) }
+            assert dst[4 * (y * 29 + x)] == (128.0 * amount.min(1.0)).round().to_u8()
+        }
+    }
+}
+
+test "subpixel strips keep their area across sample boundaries and scanlines" {
+    let style = Brush { start: 0, end: 4 }
+    let g = grid(5, 3)
+    for i in 0..17 {
+        let y = 0.5 + i.to_f64() / 16.0
+        let a = Point { x: 1.25, y }
+        let b = Point { x: 4.0, y: y + 0.125 }
+        // An unrelated diagonal in the same path used to erase the
+        // strip or double its opacity, depending on subpixel placement.
+        let edges = [Edge { a: Point { x: 0.0, y: 0.0 }, b: Point { x: 0.5, y: 3.0 } },
+                     Edge { a: Point { x: 0.0, y: 3.0 }, b: Point { x: 0.0, y: 0.0 } },
+                     Edge { a, b: Point { x: a.x, y: b.y } },
+                     Edge { a: b, b: Point { x: b.x, y: a.y } }]
+        let paint = Paint { style, pixels: b"\xff\xff\xff\xff", a, b }
+        let dst = Vec.filled<u8>(60, 0)
+        scan(mut g, mut dst, edges, 0.0, paint)
+        for row in 0..3 {
+            let y0 = row.to_f64()
+            let height = (b.y.min(y0 + 1.0) - a.y.max(y0)).max(0.0)
+            assert dst[20 * row + 7] == (height * 0.75 * 255.0).round().to_u8()
+            assert dst[20 * row + 11] == (height * 255.0).round().to_u8()
+        }
+    }
+}
+
+test "a fractional hole subtracts only its own vertical band" {
+    let outer = Edge { a: Point { x: 0.0, y: 0.125 }, b: Point { x: 0.0, y: 0.875 } }
+    let right = Edge { a: Point { x: 4.0, y: 0.875 }, b: Point { x: 4.0, y: 0.125 } }
+    let hole = Edge { a: Point { x: 1.0, y: 0.4375 }, b: Point { x: 1.0, y: 0.3125 } }
+    let end = Edge { a: Point { x: 3.0, y: 0.3125 }, b: Point { x: 3.0, y: 0.4375 } }
+    let g = grid(4, 1)
+    let dst = Vec.filled<u8>(16, 0)
+    let style = Brush { start: 0, end: 4 }
+    let paint = Paint { style, pixels: b"\xff\xff\xff\xff", a: outer.a, b: right.a }
+    scan(mut g, mut dst, [outer, right, hole, end], 0.0, paint)
+    assert dst[3] == 191 && dst[7] == 159 && dst[11] == 159 && dst[15] == 191
+}
+
+test "crowded scanlines keep clipped ties in encounter order" {
+    let hits: Vec<Hit> = []
+    let scratch: Vec<Hit> = []
+    // Both endpoints, a crowded interior bin, and one small bin.
+    let xs: [f64; 5] = [1024.0, 12.5, 0.0, 12.25, 99.0]
+    for i in 0..250 {
+        hits.push(Hit { x: xs[i % 5], winding: 1, sub: i.to_u16() })
+    }
+    sort_hits(mut hits, mut scratch, 1024)
+    let order: [u64; 5] = [2, 3, 1, 4, 0]
+    for i in 0..250 {
+        assert hits[i].sub.to_u64() == (i % 50) * 5 + order[i / 50]
+    }
+}

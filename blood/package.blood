@@ -1,0 +1,6 @@
+Package {
+    name: "bloodflow"
+    version: "0.1.0"
+    entry: "bloodflow.main"
+    ffi: Ffi { symbols: ["bf_revision_v1", "bf_straight_v1", "bf_draw_v1", "bf_over_v1", "bf_patch_v1", "bf_parallel_v1"] }
+}

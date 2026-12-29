@@ -1,0 +1,310 @@
+namespace bloodflow
+
+// A borrowed paint lasts only for this path. All spans write premultiplied
+// RGBA directly into the caller's buffer, including the first background run.
+priv struct Paint {
+    style: view Brush, pixels: [u8], a: Point, b: Point,
+    colors: [simd<f64, 4>] = [],
+}
+
+priv fn solid_color(paint: Paint) -> bool { paint.style.w == 0 && paint.pixels.len() == 4 }
+
+priv fn solid(mut dst: [u8], start: u64, end: u64, color: u32) {
+    let block = std.simd.u32x8.splat(color)
+    let i = start
+    while i + 8 <= end {
+        std.simd.u32x8.store(block, mut dst, 4 * i)
+        i += 8
+    }
+    for j in i..end { std.bytes.store_u32_le_slice(mut dst, 4 * j, color) }
+}
+
+priv fn matte(bg: [u8]) -> u32 {
+    let c = bg[3].to_u32() << 24
+    for i in 0..3 {
+        c |= (bg[i].to_u32() * bg[3].to_u32() / 255) << (8 * i).to_u32()
+    }
+    c
+}
+
+priv fn background(mut dst: [u8], bg: [u8]) {
+    solid(mut dst, 0, dst.len() / 4, matte(bg))
+}
+
+// With full coverage the denominator is 255, so nearest-integer rounding
+// cannot tie. Accumulate red/blue and green/alpha in independent 16-bit lanes.
+@inline(always)
+@overflow(wrap)
+priv fn over_pair(d: simd<u32, 8>, src: simd<u32, 8>, inv: simd<u32, 8>) -> simd<u32, 8> {
+    let mask = std.simd.u32x8.splat(0x00ff00ff)
+    let shift = std.simd.u32x8.splat(8)
+    let sum = (d & mask) * inv + src
+    // round(n/255) = ((n+128) + ((n+128)>>8)) >> 8 for n <= 65025.
+    ((sum + ((sum >> shift) & mask)) >> shift) & mask
+}
+
+@overflow(wrap)
+priv fn translucent(mut dst: [u8], start: u64, end: u64, color: u32) {
+    let a = color >> 24
+    let inv = std.simd.u32x8.splat(255 - a)
+    let rb = std.simd.u32x8.splat((color & 0x00ff00ff) * a + 0x00800080)
+    let ga = std.simd.u32x8.splat((((color >> 8) & 255) | 0x00ff0000) * a + 0x00800080)
+    let shift = std.simd.u32x8.splat(8)
+    let i = start
+    while i + 8 <= end {
+        let d = std.simd.u32x8.load(dst, 4 * i)
+        let out = over_pair(d, rb, inv) | (over_pair(d >> shift, ga, inv) << shift)
+        std.simd.u32x8.store(out, mut dst, 4 * i)
+        i += 8
+    }
+    let src = color | 0xff000000
+    for j in i..end {
+        for k in 0..4 {
+            let index = 4 * j + k
+            let s = (src >> (k * 8).to_u32()) & 255
+            dst[index] = ((s * a + dst[index].to_u32() * (255 - a) + 127) / 255).to_u8()
+        }
+    }
+}
+
+// A two-stop opaque ramp is affine between its endpoints. Advance eight
+// pixels at once in unsigned 8.24 fixed point, with the half-step for
+// rounding baked in. Decreasing ramps use two's-complement increments.
+priv const SCALE: f64 = 16777216.0
+
+@overflow(wrap)
+priv fn ramp(start: f64, step: f64) -> simd<u32, 8> {
+    let first = ((start + 0.5) * SCALE).round().to_u32()
+    let stride = ((step * SCALE).round().to_i64() & 0xffffffff).to_u32()
+    let lanes = std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    std.simd.u32x8.splat(first) + lanes * std.simd.u32x8.splat(stride)
+}
+
+@overflow(wrap)
+priv fn opaque_ramp(mut dst: [u8], paint: Paint, row: u64, start: u64, end: u64, y: u64, s: [u8], t: f64, step: f64) {
+    let r = s[0].to_f64()
+    let g = s[1].to_f64()
+    let b = s[2].to_f64()
+    let dr = s[4].to_f64() - r
+    let dg = s[5].to_f64() - g
+    let db = s[6].to_f64() - b
+    let red = ramp(r + t * dr, step * dr)
+    let green = ramp(g + t * dg, step * dg)
+    let blue = ramp(b + t * db, step * db)
+    let rr = std.simd.u32x8.splat(((8.0 * step * dr * SCALE).round().to_i64() & 0xffffffff).to_u32())
+    let gg = std.simd.u32x8.splat(((8.0 * step * dg * SCALE).round().to_i64() & 0xffffffff).to_u32())
+    let bb = std.simd.u32x8.splat(((8.0 * step * db * SCALE).round().to_i64() & 0xffffffff).to_u32())
+    // At most half a fixed-point unit of error per block, plus four
+    // for the initial lanes. Re-evaluate near byte boundaries in f64.
+    let guard = std.simd.u32x8.splat((8 + (end - start) / 16).to_u32())
+    let mask = std.simd.u32x8.splat(0x00ffffff)
+    let x = start
+    while x + 8 <= end {
+        let frac = std.simd.u32x8.min((red + guard) & mask, (green + guard) & mask)
+        if std.simd.boolx8.any(std.simd.u32x8.min(frac, (blue + guard) & mask) <= guard + guard) {
+            for i in x..x + 8 { pixel(mut dst, paint, row + i, i, y, 1.0) }
+        } else {
+            let out = (red >> std.simd.u32x8.splat(24))
+                | ((green >> std.simd.u32x8.splat(16)) & std.simd.u32x8.splat(0xff00))
+                | ((blue >> std.simd.u32x8.splat(8)) & std.simd.u32x8.splat(0xff0000))
+                | std.simd.u32x8.splat(0xff000000)
+            std.simd.u32x8.store(out, mut dst, 4 * (row + x))
+        }
+        red += rr
+        green += gg
+        blue += bb
+        x += 8
+    }
+    for i in x..end { pixel(mut dst, paint, row + i, i, y, 1.0) }
+}
+
+// With varying alpha the output is quadratic in t and also depends on
+// the existing pixels. Use f32 lanes, retrying ambiguous rounding in f64.
+@inline(always)
+priv fn lerp8(a: u8, b: u8, f: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.splat(a.to_f32()) + f * std.simd.f32x8.splat(b.to_f32() - a.to_f32())
+}
+
+@overflow(wrap)
+priv fn alpha_ramp(mut dst: [u8], paint: Paint, row: u64, start: u64, end: u64, y: u64, s: [u8], t: f64, step: f64) {
+    let x = start
+    let lanes = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let offsets = lanes * std.simd.f32x8.splat(step.to_f32())
+    let half = std.simd.f32x8.splat(0.5)
+    while x + 8 <= end {
+        let f = std.simd.f32x8.splat((t + (x - start).to_f64() * step).to_f32()) + offsets
+        let alpha = lerp8(s[3], s[7], f) * std.simd.f32x8.splat(1.0 / 255.0)
+        let d = std.simd.u32x8.load(dst, 4 * (row + x))
+        let out = std.simd.i32x8.splat(0)
+        let delta = std.simd.f32x8.splat(0.0)
+        for k in 0..4 {
+            let bg = std.simd.u32x8.to_f32((d >> std.simd.u32x8.splat((8 * k).to_u32())) & std.simd.u32x8.splat(255))
+            let src = if k == 3 { std.simd.f32x8.splat(255.0) } else { lerp8(s[k], s[k + 4], f) }
+            let value = bg + alpha * (src - bg)
+            let byte = std.simd.f32x8.to_i32(value + half)
+            delta = std.simd.f32x8.max(delta, std.simd.f32x8.abs(value - std.simd.i32x8.to_f32(byte)))
+            out |= byte << std.simd.i32x8.splat((8 * k).to_i32())
+        }
+        if std.simd.boolx8.any(delta > std.simd.f32x8.splat(0.49975)) {
+            for i in x..x + 8 { pixel(mut dst, paint, row + i, i, y, 1.0) }
+        } else {
+            std.simd.i32x8.store(out, mut dst, 4 * (row + x))
+        }
+        x += 8
+    }
+    for i in x..end { pixel(mut dst, paint, row + i, i, y, 1.0) }
+}
+
+// Split a full-coverage run at gradient stops and at the clamped ends.
+// A partial pixel, very short ramp or ill-conditioned axis uses the scalar
+// sampler instead. Recompute t at each split rather than accumulating error.
+priv fn gradient(mut dst: [u8], paint: Paint, row: u64, start: u64, end: u64, y: u64) {
+    let dx = paint.b.x - paint.a.x
+    let dy = paint.b.y - paint.a.y
+    let len2 = dx * dx + dy * dy
+    let stops = paint.pixels
+    let last = stops.len() / 4 - 1
+    let x = start
+    if last <= 256 && len2 >= 0.0001 {
+        let step = dx / len2 * last.to_f64()
+        let offset = (y.to_f64() + 0.5 - paint.a.y) * dy
+        while x + 16 <= end {
+            let t = ((x.to_f64() + 0.5 - paint.a.x) * dx + offset) / len2 * last.to_f64()
+            let i = clip(t, last - 1)
+            let f = t - i.to_f64()
+            let next = end
+            if t < 0.0 || t > last.to_f64() {
+                // Outside the axis the nearest stop extends to infinity.
+                let left = t < 0.0
+                if (left && step > 0.0) || (!left && step < 0.0) {
+                    let to_stop = if left { -t } else { last.to_f64() - t }
+                    next = x + std.num.max(1, clip((to_stop / step).ceil(), end - x))
+                }
+                let pos = if left { 0 } else { 4 * last }
+                constant(mut dst, row + x, row + next, stops[pos..pos + 4])
+            } else {
+                if step != 0.0 {
+                    let to_stop = if step > 0.0 { 1.0 - f } else { -f }
+                    next = x + 1 + clip(to_stop / step, end - x - 1)
+                }
+                let pair = stops[4 * i..4 * i + 8]
+                if next - x >= 16 && pair[3] == 255 && pair[7] == 255 {
+                    opaque_ramp(mut dst, paint, row, x, next, y, pair, f, step)
+                } else if next - x >= 16 {
+                    alpha_ramp(mut dst, paint, row, x, next, y, pair, f, step)
+                } else {
+                    for j in x..next { pixel(mut dst, paint, row + j, j, y, 1.0) }
+                }
+            }
+            x = next
+        }
+    }
+    for i in x..end { pixel(mut dst, paint, row + i, i, y, 1.0) }
+}
+
+priv fn constant(mut dst: [u8], start: u64, end: u64, rgba: [u8]) {
+    let c = std.bytes.load_u32_le(rgba, 0)
+    if rgba[3] == 255 { solid(mut dst, start, end, c) }
+    else { translucent(mut dst, start, end, c) }
+}
+
+priv fn span(mut dst: [u8], paint: Paint, row: u64, start: u64, end: u64, y: u64, coverage: f64) {
+    let stops = paint.pixels
+    if paint.style.w == 0 && coverage == 1.0 {
+        if stops.len() == 4 {
+            constant(mut dst, row + start, row + end, stops)
+            return
+        }
+        if end - start >= 16 {
+            gradient(mut dst, paint, row, start, end, y)
+            return
+        }
+    }
+    for x in start..end { pixel(mut dst, paint, row + x, x, y, coverage) }
+}
+
+priv fn pixel(mut dst: [u8], paint: Paint, idx: u64, x: u64, y: u64, coverage: f64) {
+    let p = Point { x: x.to_f64() + 0.5, y: y.to_f64() + 0.5 }
+    if paint.style.w != 0 {
+        sample_grid(mut dst, paint.style, paint.pixels, idx, p.x, p.y, coverage * paint.style.opacity)
+        return
+    }
+    let stops = paint.pixels
+    if stops.len() == 4 {
+        if coverage == 1.0 && stops[3] == 255 {
+            std.bytes.store_u32_le_slice(mut dst, 4 * idx, std.bytes.load_u32_le(stops, 0))
+            return
+        }
+        let alpha = stops[3].to_f64() * coverage / 255.0
+        for k in 0..4 {
+            let dest = dst[4 * idx + k].to_f64()
+            let src = if k == 3 { 255.0 } else { stops[k].to_f64() }
+            dst[4 * idx + k] = (dest + alpha * (src - dest)).round().to_u8()
+        }
+        return
+    }
+    let last = stops.len() / 4 - 1
+    let t = projection(p, paint.a, paint.b) * last.to_f64()
+    if last == 1 {
+        // Use the same evaluation order as the general path, even for
+        // opaque stops: a rounding tie can depend on the last bit of alpha.
+        let alpha = (((1.0 - t) * stops[3].to_f64() + t * stops[7].to_f64()) * coverage / 255.0).min(1.0)
+        for k in 0..4 {
+            let dest = dst[4 * idx + k].to_f64()
+            let src = if k == 3 { 255.0 } else { (1.0 - t) * stops[k].to_f64() + t * stops[k + 4].to_f64() }
+            dst[4 * idx + k] = (dest + alpha * (src - dest)).round().to_u8()
+        }
+        return
+    }
+    let i = t.to_u64()
+    let j = if i < last { i + 1 } else { i }
+    let f = t - i.to_f64()
+    let color: [f64; 4] = [0.0; 4]
+    for k in 0..4 {
+        color[k] = (1.0 - f) * stops[4 * i + k].to_f64() + f * stops[4 * j + k].to_f64()
+    }
+    let alpha = (color[3] * coverage / 255.0).min(1.0)
+    color[3] = 255.0
+    for k in 0..4 {
+        let dest = dst[4 * idx + k].to_f64()
+        dst[4 * idx + k] = (dest + alpha * (color[k] - dest)).round().to_u8()
+    }
+}
+
+// Compare with scalar source-over on nonuniform destinations, including
+// the guard pixels either side of an unaligned run and its SIMD tail.
+priv fn check_span(stops: [u8], a: Point, b: Point, end: u64) {
+    let style = Brush { start: 0, end: stops.len() }
+    let paint = Paint { style, pixels: stops, a, b }
+    let actual = Vec.filled<u8>(4 * (end + 3), 0)
+    for i in 0..actual.len() { actual[i] = ((i * 37 + i / 7) % 256).to_u8() }
+    let reference = actual.clone()
+    span(mut actual, paint, 0, 3, end, 0, 1.0)
+    for x in 3..end { pixel(mut reference, paint, x, x, 0, 1.0) }
+    assert actual.eq(reference)
+}
+
+test "packed source-over agrees with scalar at every byte opacity" {
+    let origin = Point { x: 0.0, y: 0.0 }
+    for alpha in 0..256 {
+        let c: [u8; 4] = [255, 0, 91, alpha.to_u8()]
+        check_span(c, origin, origin, 274)
+    }
+}
+
+test "opaque and translucent ramps preserve stops, clamping, ties and direction" {
+    let a = Point { x: 28.5, y: 0.5 }
+    let b = Point { x: 353.5, y: 0.5 }
+    let rgb = b"\x05\x5c\xbe\xff\xfa\xda\x00\xff\x48\x29\xf6\xff"
+    let alpha = b"\xee\x48\x89\x05\x02\xa3\xb7\xfe\xff\x37\x00\x80"
+    for end in 376..392 {
+        check_span(rgb, a, b, end)
+        check_span(rgb, b, a, end)
+        check_span(alpha, a, b, end)
+        check_span(alpha, b, a, end)
+    }
+    let origin = Point { x: 0.0, y: 0.0 }
+    check_span(alpha, origin, origin, 127)
+    check_span(rgb, origin, Point { x: 0.0, y: 1.0 }, 127)
+    check_span(b"\x5c\xd7\x47\xff\x0e\x15\x24\xff", origin, Point { x: 6474.0, y: 0.0 }, 6474)
+}

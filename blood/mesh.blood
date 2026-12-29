@@ -1,0 +1,653 @@
+namespace bloodflow
+
+// Camera space is right handed: the eye is at (0,0,focal), looking down -Z.
+// A zero focal distance selects orthographic projection. Geometry, lights and
+// normals are already in this space; all colour math below is linear light.
+@derive(Copy)
+pub struct V3 { x: f64, y: f64, z: f64 }
+priv const ZERO: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+priv const TILE: u64 = 32
+priv const PI: f64 = 3.141592653589793
+
+priv fn vec3(mut r: std.bytes.Reader) -> V3 fails { BadPacket } {
+    let x = number(mut r)?
+    let y = number(mut r)?
+    let z = number(mut r)?
+    V3 { x, y, z }
+}
+pub fn V3.plus(a: V3, b: V3) -> V3 { V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn V3.minus(a: V3, b: V3) -> V3 { V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+priv fn V3.times(a: V3, b: V3) -> V3 { V3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+pub fn V3.scale(a: V3, s: f64) -> V3 { V3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+pub fn V3.dot(a: V3, b: V3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+priv fn V3.unit(a: V3) -> V3 {
+    let len = a.dot(a).sqrt()
+    if len == 0.0 { ZERO } else { a.scale(1.0 / len) }
+}
+priv fn blend3(a: V3, b: V3, c: V3, weights: V3) -> V3 {
+    a.scale(weights.x).plus(b.scale(weights.y)).plus(c.scale(weights.z))
+}
+
+@derive(Copy)
+priv struct Light { pos: V3, power: V3 }
+@derive(Copy)
+priv struct Material {
+    group: u64, roughness: f64, metallic: f64, emission: V3, outline: u64 = 0,
+    texture: u32 = 0, lit: bool, translucent: bool = false, facing: bool = false,
+}
+@derive(Copy)
+priv struct Camera { w: u64, h: u64, sx: f64, sy: f64, focal: f64, ambient: V3 }
+priv struct Texture { w: u64, h: u64, pixels: Vec<u8> }
+// Texture replaces vertex RGB, so the same varying holds (u, v, 0) through
+// near-plane clipping and perspective-correct interpolation.
+priv struct Vertex { pos: V3, normal: V3, base: V3, alpha: f64 = 1.0 }
+priv struct Projected { v: Vertex, p: Point, inv_w: f64 }
+// A triangle (radius zero) uses inverse signed area. A stroke capsule
+// reuses the same interpolator with c = a, w = 0 and inverse length².
+priv struct Primitive {
+    a: u64, b: u64, c: u64, material: Material, radius: f64 = 0.0,
+    depth_ceiling: f64, inv_measure: f64, left: u64, right: u64, top: u64, bottom: u64,
+}
+priv struct Bins {
+    columns: u64, vertices: Vec<Projected>, primitives: Vec<Primitive>, lists: Vec<Vec<u64>>, entries: u64,
+    outlines: Vec<Outline> = [], borders: Vec<Edge> = [], layered: Vec<bool> = [], textures: Vec<Texture> = [],
+}
+
+priv fn spec_power(x: f64, exponent: f64) -> f64 {
+    if exponent != 30.0 { return x.pow(exponent) }
+    let x2 = x * x
+    let x3 = x2 * x
+    let x5 = x3 * x2
+    let x10 = x5 * x5
+    let x15 = x10 * x5
+    x15 * x15
+}
+
+// Match Manim's shared Lambert + normalized Blinn-Phong approximation,
+// including double-sided normals, but keep highlights above 1 for bloom.
+priv fn shade(cam: Camera, lights: [Light], mat: Material, v: Vertex) -> V3 {
+    if !mat.lit || lights.len() == 0 { return v.base }
+    let eye = V3 { x: 0.0, y: 0.0, z: if cam.focal == 0.0 || mat.facing { 1e6 } else { cam.focal } }
+    let view = eye.minus(v.pos).unit()
+    let n = v.normal.unit()
+    if n.dot(view) < 0.0 { n = n.scale(-1.0) }
+    let r = mat.roughness.max(0.03)
+    let exponent = 2.0 / (r * r * r * r) - 2.0
+    let diffuse = v.base.scale(1.0 - mat.metallic)
+    let dielectric = 0.04 * (1.0 - mat.metallic)
+    let f0 = v.base.scale(mat.metallic).plus(V3 { x: dielectric, y: dielectric, z: dielectric })
+    let result = mat.emission.plus(cam.ambient.times(diffuse.plus(f0)))
+    for light in lights {
+        let delta = light.pos.minus(v.pos)
+        let l = delta.unit()
+        let cosine = n.dot(l)
+        if cosine <= 0.0 { continue }
+        let nh = n.dot(l.plus(view).unit()).clamp(0.0, 1.0)
+        let spec = if nh > 0.0 { (exponent + 2.0) * 0.5 * spec_power(nh, exponent) } else { 0.0 }
+        let response = diffuse.plus(f0.scale(spec))
+        let factor = cosine / (PI * delta.dot(delta).max(0.0001))
+        result = result.plus(light.power.times(response).scale(factor))
+    }
+    result
+}
+
+priv fn project(cam: Camera, move v: Vertex) -> Projected {
+    let inv_w = if cam.focal == 0.0 { 1.0 } else { cam.focal / (cam.focal - v.pos.z).max(cam.focal * 0.0001) }
+    let p = Point {
+        x: cam.w.to_f64() * 0.5 + cam.sx * inv_w * v.pos.x,
+        y: cam.h.to_f64() * 0.5 - cam.sy * inv_w * v.pos.y,
+    }
+    Projected { v: move v, p, inv_w }
+}
+
+priv fn orient(a: Point, b: Point, p: Point) -> f64 {
+    (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+}
+
+priv fn bin(mut bins: Bins, cam: Camera, mat: Material, a: u64, b: u64, c: u64) fails { BadPacket } {
+    let u = bins.vertices[a].p
+    let v = bins.vertices[b].p
+    let w = bins.vertices[c].p
+    let area = orient(u, v, w)
+    if area.abs() < 1e-10 { return }
+    let left = clip(u.x.min(v.x).min(w.x), cam.w)
+    let right = clip(u.x.max(v.x).max(w.x).ceil(), cam.w)
+    let top = clip(u.y.min(v.y).min(w.y), cam.h)
+    let bottom = clip(u.y.max(v.y).max(w.y).ceil(), cam.h)
+    if left >= right || top >= bottom { return }
+    // Bound the depth of even a sample admitted by the -1e-10 edge
+    // tolerance. Disable rejection for ill-conditioned determinants (edge
+    // cancellation) or large perspective weight ratios. Otherwise sum of
+    // barycentrics is near 1; each normalized weight is above -3e-10.
+    let span = (u.x.max(v.x).max(w.x) - u.x.min(v.x).min(w.x)).max(
+                u.y.max(v.y).max(w.y) - u.y.min(v.y).min(w.y)).max(1.0)
+    let pa = bins.vertices[a]
+    let pb = bins.vertices[b]
+    let pc = bins.vertices[c]
+    let z = pa.v.pos.z.max(pb.v.pos.z).max(pc.v.pos.z)
+    let lo = pa.v.pos.z.min(pb.v.pos.z).min(pc.v.pos.z)
+    let ratio = pa.inv_w.max(pb.inv_w).max(pc.inv_w) / pa.inv_w.min(pb.inv_w).min(pc.inv_w)
+    let depth_ceiling = if ratio < 2.0 && area.abs() > span * span * 1e-8 { z + 1e-7 * (1.0 + z.abs() + lo.abs()) } else { 1e40 }
+    enqueue(mut bins, Primitive { a, b, c, material: mat, depth_ceiling, inv_measure: 1.0 / area, left, right, top, bottom })?
+}
+
+priv fn enqueue(mut bins: Bins, move prim: Primitive) fails { BadPacket } {
+    let id = bins.primitives.len()
+    let left = prim.left
+    let right = prim.right
+    let top = prim.top
+    let bottom = prim.bottom
+    bins.primitives.push(move prim)
+    for row in top / TILE..=(bottom - 1) / TILE {
+        for col in left / TILE..=(right - 1) / TILE {
+            bins.entries += 1
+            if bins.entries > 16_777_216 { fail BadPacket {} }
+            let tile = row * bins.columns + col
+            bins.lists[tile].push(id)
+            if bins.primitives[id].material.translucent || bins.primitives[id].material.outline != 0 {
+                bins.layered[tile] = true
+            }
+        }
+    }
+}
+
+// Clip before division. Interpolate all varyings on the new near-plane edge.
+priv fn submit(mut bins: Bins, cam: Camera, mat: Material, a: u64, b: u64, c: u64) fails { BadPacket } {
+    let near = cam.focal * 0.9999
+    if cam.focal == 0.0 || (bins.vertices[a].v.pos.z <= near && bins.vertices[b].v.pos.z <= near && bins.vertices[c].v.pos.z <= near) {
+        bin(mut bins, cam, mat, a, b, c)?
+        return
+    }
+    let last = c
+    let poly = [a, a, a, a]
+    let count: u64 = 0
+    for idx in [a, b, c] {
+        let prev = bins.vertices[last].v
+        let cur = bins.vertices[idx].v
+        let inside = cur.pos.z <= near
+        if (prev.pos.z <= near) != (cur.pos.z <= near) {
+            let t = (near - prev.pos.z) / (cur.pos.z - prev.pos.z)
+            let pos = prev.pos.scale(1.0 - t).plus(cur.pos.scale(t))
+            pos.z = near
+            let clipped = Vertex {
+                pos,
+                normal: prev.normal.scale(1.0 - t).plus(cur.normal.scale(t)),
+                base: prev.base.scale(1.0 - t).plus(cur.base.scale(t)),
+                alpha: prev.alpha + (cur.alpha - prev.alpha) * t,
+            }
+            poly[count] = bins.vertices.len()
+            bins.vertices.push(project(cam, move clipped))
+            count += 1
+        }
+        if inside {
+            poly[count] = idx
+            count += 1
+        }
+        last = idx
+    }
+    if count >= 3 { bin(mut bins, cam, mat, poly[0], poly[1], poly[2])? }
+    if count == 4 { bin(mut bins, cam, mat, poly[0], poly[2], poly[3])? }
+}
+
+// A tile row is eight independent four-pixel groups. One-based primitive
+// indices fit exactly in f64 (the bin entry limit is 2^24); zero is a miss.
+priv struct Winners {
+    ids: simd<f64, 4>, depth: simd<f64, 4>,
+    u: simd<f64, 4>, v: simd<f64, 4>, w: simd<f64, 4>,
+}
+
+@inline(always)
+priv fn lanes(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+priv fn new_miss() -> Winners {
+    Winners { ids: lanes(0.0), depth: lanes(-1e40), u: lanes(0.0), v: lanes(0.0), w: lanes(0.0) }
+}
+
+@inline(always)
+priv fn edge4(a: Point, b: Point, x: simd<f64, 4>, y: f64) -> simd<f64, 4> {
+    lanes((b.x - a.x) * (y - a.y)) - lanes(b.y - a.y) * (x - lanes(a.x))
+}
+
+// Only the winning sample in a tile gets shaded. No full-size depth, normal
+// or material buffers. A later coplanar surface wins a tie.
+@inline(always)
+priv fn visibility(mut hits: Vec<Winners>, id: u64, bins: Bins, ox: u64, oy: u64, offset: Point, limits: [Limit]) {
+    let t = bins.primitives[id]
+    let a = bins.vertices[t.a]
+    let b = bins.vertices[t.b]
+    let c = bins.vertices[t.c]
+    let left = std.num.max(t.left, ox)
+    let right = std.num.min(t.right, ox + TILE)
+    let xs = std.simd.f64x4.from_array([0.0, 1.0, 2.0, 3.0]) + lanes(offset.x)
+    let inv = lanes(t.inv_measure)
+    for y in std.num.max(t.top, oy)..std.num.min(t.bottom, oy + TILE) {
+        let py = y.to_f64() + offset.y
+        for block in left / 4..(right + 3) / 4 {
+            let x = lanes((block * 4).to_f64()) + xs
+            let u = lanes(0.0)
+            let v = lanes(0.0)
+            let w = lanes(0.0)
+            let inside = (x >= lanes(left.to_f64())) & (x < lanes(right.to_f64()))
+            if t.radius > 0.0 {
+                // A round stroke is a capsule. The closest point on its
+                // projected centre line gives the screen-space weights.
+                let dx = lanes(b.p.x - a.p.x)
+                let dy = lanes(b.p.y - a.p.y)
+                let sx = x - lanes(a.p.x)
+                let sy = lanes(py - a.p.y)
+                v = std.simd.f64x4.clamp((sx * dx + sy * dy) * inv, 0.0, 1.0)
+                u = lanes(1.0) - v
+                let rx = sx - v * dx
+                let ry = sy - v * dy
+                inside = inside & (rx * rx + ry * ry <= lanes(t.radius * t.radius))
+            } else {
+                u = edge4(b.p, c.p, x, py) * inv
+                v = edge4(c.p, a.p, x, py) * inv
+                w = edge4(a.p, b.p, x, py) * inv
+                if !limits.is_empty() && t.material.translucent {
+                    // A translucent shared edge must belong to just one face.
+                    inside = inside & owns(u, b.p, c.p, t.inv_measure) & owns(v, c.p, a.p, t.inv_measure) & owns(w, a.p, b.p, t.inv_measure)
+                } else {
+                    inside = inside & (u >= lanes(-1e-10)) & (v >= lanes(-1e-10)) & (w >= lanes(-1e-10))
+                }
+            }
+            if !std.simd.boolx4.any(inside) { continue }
+            u *= lanes(a.inv_w)
+            v *= lanes(b.inv_w)
+            w *= lanes(c.inv_w)
+            let scale = lanes(1.0) / std.simd.f64x4.select(inside, u + v + w, lanes(1.0))
+            u *= scale
+            v *= scale
+            w *= scale
+            // Interpolate differences so constant-z faces tie exactly, even
+            // if different diagonals round u + v + w differently.
+            let z = a.v.pos.z
+            let depth = lanes(z) + v * lanes(b.v.pos.z - z) + w * lanes(c.v.pos.z - z)
+            let index = (y - oy) * (TILE / 4) + block - ox / 4
+            let old = hits[index]
+            let win = inside & (depth >= old.depth)
+            if !limits.is_empty() {
+                let prev = limits[index]
+                win = win & ((depth < prev.depth) | ((depth == prev.depth) & (lanes((id + 1).to_f64()) < prev.ids)))
+            }
+            hits[index] = Winners {
+                ids: std.simd.f64x4.select(win, lanes((id + 1).to_f64()), old.ids),
+                depth: std.simd.f64x4.select(win, depth, old.depth),
+                u: std.simd.f64x4.select(win, u, old.u),
+                v: std.simd.f64x4.select(win, v, old.v),
+                w: std.simd.f64x4.select(win, w, old.w),
+            }
+        }
+    }
+}
+
+// Four adjacent pixels on one face share the triangle, material and lights.
+// Keep the arithmetic order of the scalar path for perspective interpolation.
+priv struct Quad { x: simd<f64, 4>, y: simd<f64, 4>, z: simd<f64, 4> }
+
+priv fn broadcast(v: V3) -> Quad { Quad { x: lanes(v.x), y: lanes(v.y), z: lanes(v.z) } }
+priv fn Quad.add(a: Quad, b: Quad) -> Quad { Quad { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+priv fn Quad.sub(a: Quad, b: Quad) -> Quad { Quad { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+priv fn Quad.mul(a: Quad, b: Quad) -> Quad { Quad { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+priv fn Quad.scale(a: Quad, s: simd<f64, 4>) -> Quad { Quad { x: a.x * s, y: a.y * s, z: a.z * s } }
+priv fn Quad.dot(a: Quad, b: Quad) -> simd<f64, 4> { a.x * b.x + a.y * b.y + a.z * b.z }
+priv fn Quad.unit(a: Quad) -> Quad {
+    let len = std.simd.f64x4.sqrt(a.dot(a))
+    let scale = lanes(1.0) / std.simd.f64x4.select(len == lanes(0.0), lanes(1.0), len)
+    a.scale(scale)
+}
+priv fn interp(a: V3, b: V3, c: V3, hit: Winners) -> Quad {
+    broadcast(a).scale(hit.u).add(broadcast(b).scale(hit.v)).add(broadcast(c).scale(hit.w))
+}
+
+priv fn shade4(cam: Camera, lights: [Light], mat: Material, hit: Winners, a: Vertex, b: Vertex, c: Vertex) -> Quad {
+    let base = interp(a.base, b.base, c.base, hit)
+    if !mat.lit || lights.len() == 0 { return base }
+    let pos = interp(a.pos, b.pos, c.pos, hit)
+    light4(cam, lights, mat, pos, interp(a.normal, b.normal, c.normal, hit), base)
+}
+
+priv fn interpolate(bins: Bins, hit: Winners, id: u64, j: u64) -> Vertex {
+    let weights = V3 { x: std.simd.f64x4.lane(hit.u, j), y: std.simd.f64x4.lane(hit.v, j), z: std.simd.f64x4.lane(hit.w, j) }
+    let t = bins.primitives[id - 1]
+    let a = bins.vertices[t.a].v
+    let b = bins.vertices[t.b].v
+    let c = bins.vertices[t.c].v
+    Vertex {
+        pos: blend3(a.pos, b.pos, c.pos, weights),
+        normal: blend3(a.normal, b.normal, c.normal, weights),
+        base: blend3(a.base, b.base, c.base, weights),
+        alpha: a.alpha + weights.y * (b.alpha - a.alpha) + weights.z * (c.alpha - a.alpha),
+    }
+}
+
+priv fn gather(p: [V3; 4]) -> Quad {
+    Quad { x: std.simd.f64x4.from_array([p[0].x, p[1].x,p[2].x, p[3].x]),
+           y: std.simd.f64x4.from_array([p[0].y, p[1].y,p[2].y, p[3].y]),
+           z: std.simd.f64x4.from_array([p[0].z, p[1].z,p[2].z, p[3].z]) }
+}
+
+priv fn light4(cam: Camera, lights: [Light], mat: Material, pos: Quad, normal: Quad, base: Quad) -> Quad {
+    let eye = V3 { x: 0.0, y: 0.0, z: if cam.focal == 0.0 || mat.facing { 1e6 } else { cam.focal } }
+    let view = broadcast(eye).sub(pos).unit()
+    let n = normal.unit()
+    n = n.scale(std.simd.f64x4.select(n.dot(view) < lanes(0.0), lanes(-1.0), lanes(1.0)))
+    let r = mat.roughness.max(0.03)
+    let exponent = 2.0 / (r * r * r * r) - 2.0
+    let diffuse = base.scale(lanes(1.0 - mat.metallic))
+    let d = lanes(0.04 * (1.0 - mat.metallic))
+    let f0 = base.scale(lanes(mat.metallic)).add(Quad { x: d, y: d, z: d })
+    let result = broadcast(mat.emission).add(broadcast(cam.ambient).mul(diffuse.add(f0)))
+    for light in lights {
+        let delta = broadcast(light.pos).sub(pos)
+        let l = delta.unit()
+        let cosine = std.simd.f64x4.max(n.dot(l), lanes(0.0))
+        if std.simd.boolx4.all(cosine == lanes(0.0)) { continue }
+        let nh = std.simd.f64x4.clamp(n.dot(l.add(view).unit()), 0.0, 1.0)
+        let spec = lanes((exponent + 2.0) * 0.5) * power4(nh, exponent)
+        let response = diffuse.add(f0.scale(spec))
+        let factor = cosine / (lanes(PI) * std.simd.f64x4.max(delta.dot(delta), lanes(0.0001)))
+        result = result.add(broadcast(light.power).mul(response).scale(factor))
+    }
+    result
+}
+
+// Roughness 0.5 (the default) gives exponent 30, just six multiplies.
+priv fn power4(x: simd<f64, 4>, exponent: f64) -> simd<f64, 4> {
+    if exponent == 30.0 {
+        let x2 = x * x
+        let x3 = x2 * x
+        let x5 = x3 * x2
+        let x10 = x5 * x5
+        let x15 = x10 * x5
+        return x15 * x15
+    }
+    let a = std.simd.f64x4.to_array(x)
+    for j in 0..4 { if a[j] > 0.0 { a[j] = a[j].pow(exponent) } }
+    std.simd.f64x4.from_array(a)
+}
+
+priv fn write_sample(mut dst: [u8], index: u64, color: V3, coverage: f64, table: Transfer, reinhard: bool) {
+    let k = index * 4
+    let r = encode(table, color.x, reinhard)
+    let g = encode(table, color.y, reinhard)
+    let b = encode(table, color.z, reinhard)
+    if coverage == 1.0 {
+        dst[k] = r
+        dst[k + 1] = g
+        dst[k + 2] = b
+        dst[k + 3] = 255
+    } else {
+        let rgba = [r, g, b, 255]
+        for c in 0..4 {
+            dst[k + c] = (rgba[c].to_f64() * coverage + dst[k + c].to_f64() * (1.0 - coverage)).round().to_u8()
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Radiance { rgb: V3, coverage: f64 }
+priv const DARK: Radiance = Radiance { rgb: ZERO, coverage: 0.0 }
+
+@inline(always)
+priv fn accumulate(mut dst: [u8], mut image: [Radiance], table: Transfer,
+                   color: V3, i: u64, ox: u64, oy: u64, width: u64, glow: bool, weight: f64, reinhard: bool) {
+    let index = (oy + i / TILE) * width + ox + i % TILE
+    if !glow && weight == 1.0 {
+        write_sample(mut dst, index, color, 1.0, table, reinhard)
+    } else {
+        let k = if glow { index } else { i }
+        image[k].rgb = image[k].rgb.plus(color.scale(weight))
+        image[k].coverage += weight
+    }
+}
+
+priv struct SceneData {
+    cam: Camera, lights: Vec<Light>, bins: Bins, samples: u64, effects: Effects,
+}
+
+// A full block can share lighting when all winners use one material.
+// Along silhouettes or material boundaries, fall back to individual lanes.
+@inline(always)
+priv fn block_color(scene: SceneData, hit: Winners) -> Option<Quad> {
+    if !std.simd.boolx4.all(hit.ids > lanes(0.0)) { return .None }
+    let first = std.simd.f64x4.lane(hit.ids, 0)
+    let t = scene.bins.primitives[first.to_u64() - 1]
+    if std.simd.boolx4.all(hit.ids == lanes(first)) {
+        return .Some(shade4(scene.cam, scene.lights, t.material, hit,
+                          scene.bins.vertices[t.a].v, scene.bins.vertices[t.b].v, scene.bins.vertices[t.c].v))
+    }
+    if !t.material.lit || scene.lights.is_empty() { return .None }
+    let ids = std.simd.f64x4.to_array(hit.ids)
+    let p = [ZERO; 4]
+    let n = [ZERO; 4]
+    let color = [ZERO; 4]
+    for j in 0..4 {
+        let id = ids[j].to_u64()
+        if scene.bins.primitives[id - 1].material.group != t.material.group { return .None }
+        let sample = interpolate(scene.bins, hit, id, j)
+        p[j] = sample.pos
+        n[j] = sample.normal
+        color[j] = sample.base
+    }
+    .Some(light4(scene.cam, scene.lights, t.material, gather(p), gather(n), gather(color)))
+}
+
+// Bloom samples neighboring tiles, so only bloom needs frame-sized HDR
+// storage. Otherwise resolve 4x in tile-local scratch and 1x directly.
+priv fn band(scene: SceneData,
+             mut dst: [u8], mut image: [Radiance], table: Transfer, begin: u64, end: u64) {
+    let cam = scene.cam
+    let samples = scene.samples
+    let effects = scene.effects
+    let glow = effects.intensity > 0.0 && effects.levels > 0
+    let weight = 1.0 / samples.to_f64()
+    let offsets = [Point { x: 0.375, y: 0.125 }, Point { x: 0.875, y: 0.375 },
+                   Point { x: 0.125, y: 0.625 }, Point { x: 0.625, y: 0.875 }]
+    let miss = new_miss()
+    let hits = Vec.filled<Winners>(TILE * TILE / 4, miss)
+    let layers = Layers {}
+    for tile in begin..end {
+        if scene.bins.lists[tile].is_empty() { continue }
+        let ox = (tile % scene.bins.columns) * TILE
+        let oy = (tile / scene.bins.columns) * TILE
+        let local_y = oy - (begin / scene.bins.columns) * TILE
+        for pass in 0..samples {
+            let offset = if samples == 1 { Point { x: 0.5, y: 0.5 } } else { offsets[pass] }
+            if scene.bins.layered[tile] {
+                peel(scene, tile, ox, oy, offset, mut hits, mut layers)
+                for i in 0..layers.pixels.len() {
+                    let p = layers.pixels[i]
+                    if p.coverage == 0.0 { continue }
+                    let index = (local_y + i / TILE) * cam.w + ox + i % TILE
+                    if !glow && samples == 1 {
+                        write_sample(mut dst, index, p.rgb.scale(1.0 / p.coverage), p.coverage, table, effects.reinhard)
+                    } else {
+                        let k = if glow { index } else { i }
+                        image[k].rgb = image[k].rgb.plus(p.rgb.scale(weight))
+                        image[k].coverage += p.coverage * weight
+                    }
+                }
+                continue
+            }
+            for i in 0..hits.len() { hits[i] = new_miss() }
+            // Occasionally update the worst winning depth. Uncovered
+            // samples retain the miss sentinel, preventing early rejection.
+            let floor = -1e40
+            let interval: u64 = 0
+            for id in scene.bins.lists[tile] {
+                if scene.bins.primitives[id].depth_ceiling < floor { continue }
+                visibility(mut hits, id, scene.bins, ox, oy, offset, [])
+                interval += 1
+                if interval == 24 {
+                    let depth = lanes(1e40)
+                    for i in 0..hits.len() { depth = std.simd.f64x4.min(depth, hits[i].depth) }
+                    floor = std.simd.f64x4.reduce_min(depth)
+                    interval = 0
+                }
+            }
+            for block in 0..hits.len() {
+                let hit = hits[block]
+                if std.simd.boolx4.all(hit.ids == lanes(0.0)) { continue }
+                match block_color(scene, hit) {
+                    .Some(q) => {
+                        for j in 0..4 {
+                            let color = V3 {
+                                x: std.simd.f64x4.lane(q.x, j),
+                                y: std.simd.f64x4.lane(q.y, j),
+                                z: std.simd.f64x4.lane(q.z, j),
+                            }
+                            accumulate(mut dst, mut image, table, color, block * 4 + j,
+                                       ox, local_y, cam.w, glow, weight, effects.reinhard)
+                        }
+                        continue
+                    }
+                    .None => {}
+                }
+                for j in 0..4 {
+                    let id = std.simd.f64x4.lane(hit.ids, j).to_u64()
+                    if id == 0 { continue }
+                    let i = block * 4 + j
+                    let sample = interpolate(scene.bins, hit, id, j)
+                    let t = scene.bins.primitives[id - 1]
+                    let color = shade(cam, scene.lights, t.material, sample)
+                    accumulate(mut dst, mut image, table, color, i,
+                               ox, local_y, cam.w, glow, weight, effects.reinhard)
+                }
+            }
+        }
+        if !glow && samples == 4 {
+            for i in 0..image.len() {
+                let c = image[i].coverage
+                if c == 0.0 { continue }
+                let index = (local_y + i / TILE) * cam.w + ox + i % TILE
+                write_sample(mut dst, index, image[i].rgb.scale(1.0 / c), c, table, effects.reinhard)
+                image[i] = DARK
+            }
+        }
+    }
+}
+
+// Both serial and parallel draws consume the same underlay and mesh records.
+priv fn mesh_layer(mut g: Grid, mut dst: [u8], mut r: std.bytes.Reader) -> SceneData fails { BadPacket } {
+    let size = word(mut r)?
+    let .Some(underlay) = r.take(size) else { fail BadPacket {} }
+    paths(mut g, mut dst, underlay)?
+    let sx = number(mut r)?
+    let sy = number(mut r)?
+    let focal = number(mut r)?
+    let zoom = number(mut r)?
+    let ambient = vec3(mut r)?
+    let cam = Camera { w: g.w, h: g.h, sx, sy, focal, ambient }
+    let threshold = number(mut r)?
+    let intensity = number(mut r)?
+    let levels = word(mut r)?
+    let reinhard = word(mut r)? == 1
+    let samples = word(mut r)?
+    if samples != 1 && samples != 4 { fail BadPacket {} }
+    if zoom <= 0.0 || sx <= 0.0 || sy <= 0.0 || focal < 0.0 || threshold < 0.0 || intensity < 0.0 || levels > 12 {
+        fail BadPacket {}
+    }
+    let count = word(mut r)?
+    let lights: Vec<Light> = []
+    for _ in 0..count {
+        let pos = vec3(mut r)?
+        let power = vec3(mut r)?
+        lights.push(Light { pos, power })
+    }
+    let columns = (g.w + TILE - 1) / TILE
+    let bins = Bins { columns, vertices: [], primitives: [], lists: [], entries: 0 }
+    for _ in 0..columns * ((g.h + TILE - 1) / TILE) { bins.lists.push([]) }
+    bins.layered = Vec.filled<bool>(bins.lists.len(), false)
+    let meshes = word(mut r)?
+    for group in 0..meshes {
+        let n = word(mut r)?
+        if n == 0xffffffff {
+            depth_path(mut bins, cam, group, mut r)?
+            continue
+        }
+        let triangles = word(mut r)?
+        let flags = word(mut r)?
+        if flags > 31 { fail BadPacket {} }
+        let lit = (flags & 1) != 0
+        let translucent = (flags & 2) != 0
+        let roughness = number(mut r)?
+        let metallic = number(mut r)?
+        let emission = vec3(mut r)?
+        if roughness < 0.0 || roughness > 1.0 || metallic < 0.0 || metallic > 1.0 { fail BadPacket {} }
+        // Camera-facing vertices are already shifted to the projected anchor.
+        // Their offsets stay unscaled, but they share the scene's depth buffer.
+        let facing = (flags & 16) != 0
+        let view = cam
+        if facing { view.focal = 0.0; view.sx /= zoom; view.sy /= zoom }
+        let mat = Material { group, lit, roughness, metallic, emission, translucent, facing }
+        if (flags & 8) != 0 {
+            let w = word(mut r)?
+            let h = word(mut r)?
+            if w == 0 || h == 0 || w > 16384 || h > 16384 { fail BadPacket {} }
+            let .Some(pixels) = r.take(4 * w * h) else { fail BadPacket {} }
+            bins.textures.push(Texture { w, h, pixels: pixels.to_vec() })
+            mat.texture = bins.textures.len().to_u32()
+            // Even opaque vertices can expose another layer through the texture.
+            mat.translucent = true
+        }
+        let base_index = bins.vertices.len()
+        for _ in 0..n {
+            let pos = vec3(mut r)?
+            let normal = vec3(mut r)?
+            let base = if mat.texture == 0 { vec3(mut r)? } else {
+                V3 { x: number(mut r)?, y: number(mut r)?, z: 0.0 }
+            }
+            let alpha = if translucent { number(mut r)? } else { 1.0 }
+            if alpha < 0.0 || alpha > 1.0 { fail BadPacket {} }
+            let vertex = Vertex { pos, normal, base, alpha }
+            bins.vertices.push(project(view, move vertex))
+        }
+        let outlined = (flags & 4) != 0
+        let first = bins.outlines.len()
+        if outlined { read_outlines(mut bins, view, base_index, n, mut r)? }
+        for _ in 0..triangles {
+            let a = word(mut r)?
+            let b = word(mut r)?
+            let c = word(mut r)?
+            if a >= n || b >= n || c >= n { fail BadPacket {} }
+            if outlined {
+                let face = first + word(mut r)?
+                if face >= bins.outlines.len() { fail BadPacket {} }
+                mat.outline = face + 1
+            }
+            submit(mut bins, view, mat, base_index + a, base_index + b, base_index + c)?
+        }
+    }
+    SceneData { cam, lights: move lights, bins: move bins, samples, effects: Effects { threshold, intensity, levels, reinhard } }
+}
+
+priv fn resolve(scene: SceneData, mut dst: [u8], g: Grid) {
+    let table = transfer()
+    let glow = scene.effects.intensity > 0.0 && scene.effects.levels > 0
+    let count = if glow { g.w * g.h } else if scene.samples == 4 { TILE * TILE } else { 0 }
+    let image = Vec.filled<Radiance>(count, DARK)
+    band(scene, mut dst, mut image, table, 0, scene.bins.lists.len())
+    if glow { finish_meshes(g, mut dst, image, scene.effects, table) }
+}
+
+// A work item owns a whole row of tiles, including the final short row.
+// Bins, lights and sRGB thresholds are shared read-only. In bloom mode the
+// disjoint mutable output is HDR instead of RGBA; join before filtering.
+priv fn parallel_mesh(scene: SceneData, mut dst: [u8], g: Grid) needs { std.tasks.Tasks } {
+    let table = transfer()
+    let columns = scene.bins.columns
+    if scene.effects.intensity > 0.0 && scene.effects.levels > 0 {
+        let image = Vec.filled<Radiance>(g.w * g.h, DARK)
+        std.tasks.par_for_chunks_mut(mut image, g.w * TILE) { row, mut part =>
+            let unused: Vec<u8> = []
+            band(scene, mut unused, mut part, table, row * columns, (row + 1) * columns)
+        }
+        parallel_finish(g, mut dst, image, scene.effects, table)
+    } else {
+        std.tasks.par_for_chunks_mut(mut dst, 4 * g.w * TILE) { row, mut part =>
+            let scratch = Vec.filled<Radiance>(if scene.samples == 4 { TILE * TILE } else { 0 }, DARK)
+            band(scene, mut part, mut scratch, table, row * columns, (row + 1) * columns)
+        }
+    }
+}

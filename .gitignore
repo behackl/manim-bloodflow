@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.py[cod]
+*.so
+*.dylib
+*.dll
+*.egg-info/
+/src/manim_bloodflow/bloodflow-terminal*
+/build/
+/dist/
+/media/
+/*.png
+/uv.lock

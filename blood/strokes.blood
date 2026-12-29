@@ -1,0 +1,148 @@
+namespace bloodflow
+
+// Non-round styles use the existing nonzero fill rasterizer. Outline the
+// union of segment rectangles and outer wedges, all with the same winding:
+// even at a reversal or crossing, a translucent brush only blends once.
+pub struct Stroke {
+    cap: u8 = 0,    // round, butt, square
+    join: u8 = 0,   // round, bevel, miter
+    edges: Vec<Edge> = [],
+}
+
+pub fn Stroke.styled(s: Stroke) -> bool { s.cap != 0 || s.join != 0 }
+
+priv fn Point.plus(a: Point, b: Point) -> Point { Point { x: a.x + b.x, y: a.y + b.y } }
+priv fn Point.scale(a: Point, k: f64) -> Point { Point { x: a.x * k, y: a.y * k } }
+priv fn Point.neg(a: Point) -> Point { Point { x: -a.x, y: -a.y } }
+priv fn Point.cw(a: Point) -> Point { Point { x: a.y, y: -a.x } }
+priv fn Point.norm2(a: Point) -> f64 { a.x * a.x + a.y * a.y }
+
+priv fn side(mut out: Vec<Edge>, a: Point, b: Point) fails { BadPacket } {
+    if a.y == b.y { return }
+    if out.len() >= MAX_PATH_EDGES { fail BadPacket {} }
+    out.push(Edge { a, b })
+}
+
+// Clockwise arc of at most half a circle. Subdivide to <= 0.1px sagitta,
+// using the chord normal for the midpoint even at exactly 180 degrees.
+priv fn arc(mut out: Vec<Edge>, p: Point, u: Point, v: Point, r: f64, depth: u64) fails { BadPacket } {
+    let normal = u.plus(v.neg()).cw()
+    let d2 = normal.norm2()
+    if depth == 12 || d2 <= (0.4 * r).min(2.0 * r * r) {
+        side(mut out, p.plus(u), p.plus(v))?
+        return
+    }
+    let middle = normal.scale(r / d2.sqrt())
+    arc(mut out, p, u, middle, r, depth + 1)?
+    arc(mut out, p, middle, v, r, depth + 1)?
+}
+
+priv fn corner(mut out: Vec<Edge>, p: Point, before: Point, after: Point, r: f64, join: u8) fails { BadPacket } {
+    // Orient the outside clockwise. Inside, retain the two half ends of
+    // the rectangles: trimming to an intersection fails on short segments.
+    let u = before
+    let v = after
+    if before.x * after.y > before.y * after.x { u = after.neg(); v = before.neg() }
+    side(mut out, p.plus(v.neg()), p)?
+    side(mut out, p, p.plus(u.neg()))?
+    if join == 0 {
+        arc(mut out, p, u, v, r, 0)?
+        return
+    }
+    // The bisector points to the intersection of the two offset lines.
+    // Limit a miter to ten radii (also used for dirty bounds in Python).
+    let bisector = mid(u, v)
+    let d2 = bisector.norm2()
+    if join == 2 && d2 >= r * r / 100.0 {
+        let tip = p.plus(bisector.scale(r * r / d2))
+        side(mut out, p.plus(u), tip)?
+        side(mut out, tip, p.plus(v))?
+    } else {
+        side(mut out, p.plus(u), p.plus(v))?
+    }
+}
+
+priv fn cap_end(mut out: Vec<Edge>, p: Point, u: Point, r: f64, cap: u8) fails { BadPacket } {
+    if cap == 0 { arc(mut out, p, u, u.neg(), r, 0)?; return }
+    let a = p.plus(u)
+    let b = p.plus(u.neg())
+    if cap == 2 {
+        let extension = u.cw()
+        side(mut out, a, a.plus(extension))?
+        side(mut out, b.plus(extension), b)?
+        a = a.plus(extension)
+        b = b.plus(extension)
+    }
+    side(mut out, a, b)?
+}
+
+priv fn offset_normal(e: Edge, r: f64) -> Point {
+    // flatten omits zero-length chords.
+    let n = Point { x: e.a.y - e.b.y, y: e.b.x - e.a.x }
+    n.scale(r / n.norm2().sqrt())
+}
+
+priv fn handle(p: Point, a: Point, b: Point, q: Point) -> Point {
+    if a.x != p.x || a.y != p.y { return a }
+    if b.x != p.x || b.y != p.y { return b }
+    q
+}
+
+pub fn Stroke.contour(mut s: Stroke, path: [Edge], width: f64, head: Point, tail: Point) fails { BadPacket } {
+    if !s.styled() || path.is_empty() || width <= 0.0 { return }
+    let r = width * 0.5
+    let start = path[0].a
+    let first = offset_normal(path[0], r)
+    let end = path[path.len() - 1].b
+    let closed = start.x == end.x && start.y == end.y
+    // Meet each cap at its actual normal, without rotating the chords
+    // used to find the interior joins. Closed seams have no caps.
+    let entry = if closed { first } else { offset_normal(Edge { a: start, b: head }, r) }
+    let exit = if closed { first } else { offset_normal(Edge { a: tail, b: end }, r) }
+    let from = entry
+    let n = first
+    for i in 0..path.len() {
+        let e = path[i]
+        let to = n
+        let next = n
+        let shared = false
+        if i + 1 < path.len() {
+            let f = path[i + 1]
+            next = offset_normal(f, r)
+            // Meet both offset sides at one miter when it consumes at most
+            // half of either chord. Short segments keep the full union above.
+            if s.join == 2 {
+                let m = mid(n, next)
+                let d2 = m.norm2()
+                if d2 >= r * r / 100.0 {
+                    let tip = m.scale(r * r / d2)
+                    let span = 4.0 * tip.plus(n.neg()).norm2()
+                    if span <= e.b.plus(e.a.neg()).norm2().min(f.b.plus(f.a.neg()).norm2()) {
+                        to = tip
+                        shared = true
+                    }
+                }
+            }
+        } else if !closed { to = exit }
+        side(mut s.edges, e.a.plus(from), e.b.plus(to))?
+        side(mut s.edges, e.b.plus(to.neg()), e.a.plus(from.neg()))?
+        if !shared && i + 1 < path.len() { corner(mut s.edges, e.b, n, next, r, s.join)? }
+        from = if shared { to } else { next }
+        n = next
+    }
+    if closed {
+        corner(mut s.edges, start, n, first, r, s.join)?
+    } else {
+        cap_end(mut s.edges, start, entry.neg(), r, s.cap)?
+        cap_end(mut s.edges, end, exit, r, s.cap)?
+    }
+}
+
+pub fn Stroke.submit(mut s: Stroke, mut g: Grid, mut dst: [u8], path: [Edge], width: f64, paint: Paint) {
+    if s.styled() {
+        if !g.shared || !solid_color(paint) { sort_edges(mut s.edges) }
+        submit_path(mut g, mut dst, s.edges, 0.0, paint)
+    } else {
+        submit_path(mut g, mut dst, path, width, paint)
+    }
+}

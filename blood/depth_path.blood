@@ -1,0 +1,100 @@
+namespace bloodflow
+
+// A depth-sorted path in a mesh scene is not a flat overlay. Subdivide
+// cubics in camera space so the centreline retains its actual depth.
+priv struct DepthPath { cam: Camera, mat: Material, color: V3, radius: f64, anchor: u64 }
+
+priv fn path_vertex(mut bins: Bins, path: DepthPath, pos: V3) -> u64 fails { BadPacket } {
+    let id = bins.vertices.len()
+    if id >= 4_000_000 { fail BadPacket {} }
+    let v = Vertex { pos, normal: ZERO, base: path.color }
+    bins.vertices.push(project(path.cam, move v))
+    id
+}
+
+priv fn capsule(mut bins: Bins, path: DepthPath, start: V3, end: V3) fails { BadPacket } {
+    let cam = path.cam
+    let near = cam.focal * 0.9999
+    let p = start
+    let q = end
+    if cam.focal > 0.0 && (p.z > near || q.z > near) {
+        if p.z > near && q.z > near { return }
+        let cut = p.plus(q.minus(p).scale((near - p.z) / (q.z - p.z)))
+        cut.z = near
+        if p.z > near { p = cut } else { q = cut }
+    }
+    // When the whole segment projects onto one point, use the nearer end.
+    let a = path_vertex(mut bins, path, if p.z >= q.z { p } else { q })?
+    let b = path_vertex(mut bins, path, if p.z >= q.z { q } else { p })?
+    let u = bins.vertices[a].p
+    let v = bins.vertices[b].p
+    let radius = path.radius
+    let left = clip(u.x.min(v.x) - radius, cam.w)
+    let right = clip((u.x.max(v.x) + radius).ceil(), cam.w)
+    let top = clip(u.y.min(v.y) - radius, cam.h)
+    let bottom = clip((u.y.max(v.y) + radius).ceil(), cam.h)
+    if left >= right || top >= bottom { return }
+    let dx = v.x - u.x
+    let dy = v.y - u.y
+    let len2 = dx * dx + dy * dy
+    let inv_measure = if len2 == 0.0 { 0.0 } else { 1.0 / len2 }
+    enqueue(mut bins, Primitive { a, b, c: a, material: path.mat, radius,
+            depth_ceiling: p.z.max(q.z), inv_measure, left, right, top, bottom })?
+}
+
+// Bound the distance from a control to the finite chord in 3D. Screen
+// flatness alone misses curves which bow towards the eye and back.
+priv fn deviation(p: V3, a: V3, d: V3) -> f64 {
+    let delta = d.minus(a)
+    let v = p.minus(a)
+    let den = delta.dot(delta)
+    let t = if den > 0.0 { (v.dot(delta) / den).clamp(0.0, 1.0) } else { 0.0 }
+    let r = v.minus(delta.scale(t))
+    r.dot(r)
+}
+
+priv fn depth_curve(mut bins: Bins, path: DepthPath, a: V3, b: V3, c: V3, d: V3, depth: u64) fails { BadPacket } {
+    let cam = path.cam
+    let scale = cam.sx.max(cam.sy)
+    if cam.focal > 0.0 {
+        if a.z.min(b.z).min(c.z).min(d.z) > cam.focal * 0.9999 { return }
+        let z = a.z.max(b.z).max(c.z).max(d.z)
+        scale *= cam.focal / (cam.focal - z).max(cam.focal * 0.0001)
+    }
+    let limit = 0.01 / (scale * scale)
+    if depth == 12 || (deviation(b, a, d) <= limit && deviation(c, a, d) <= limit) {
+        if path.radius > 0.0 { capsule(mut bins, path, a, d)? }
+        else {
+            let u = path_vertex(mut bins, path, a)?
+            let v = path_vertex(mut bins, path, d)?
+            submit(mut bins, cam, path.mat, path.anchor, u, v)?
+        }
+        return
+    }
+    let ab = a.plus(b).scale(0.5)
+    let bc = b.plus(c).scale(0.5)
+    let cd = c.plus(d).scale(0.5)
+    let abc = ab.plus(bc).scale(0.5)
+    let bcd = bc.plus(cd).scale(0.5)
+    let pivot = abc.plus(bcd).scale(0.5)
+    depth_curve(mut bins, path, a, ab, abc, pivot, depth + 1)?
+    depth_curve(mut bins, path, pivot, bcd, cd, d, depth + 1)?
+}
+
+priv fn depth_path(mut bins: Bins, cam: Camera, group: u64, mut r: std.bytes.Reader) fails { BadPacket } {
+    let curves = word(mut r)?
+    let width = number(mut r)?
+    if width < 0.0 { fail BadPacket {} }
+    let color = vec3(mut r)?
+    let mat = Material { group, lit: false, roughness: 0.5, metallic: 0.0, emission: ZERO }
+    let path = DepthPath { cam, mat, color, radius: width * 0.5, anchor: bins.vertices.len() }
+    for i in 0..curves {
+        let a = vec3(mut r)?
+        let b = vec3(mut r)?
+        let c = vec3(mut r)?
+        let d = vec3(mut r)?
+        // The adapter verifies a convex planar contour for filled paths.
+        if i == 0 && width == 0.0 { let _ = path_vertex(mut bins, path, a)? }
+        depth_curve(mut bins, path, a, b, c, d, 0)?
+    }
+}

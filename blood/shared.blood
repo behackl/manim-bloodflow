@@ -1,0 +1,117 @@
+namespace bloodflow
+
+// A coverage fraction alone cannot distinguish adjacent halves of a pixel
+// from two paints on the same half. Keep the sub-row intervals shared until
+// after source-over. One winding per draw: never cancel different paths.
+priv struct Joint {
+    edges: Vec<Edge> = [], colors: Vec<simd<f64, 4>> = [], bottom: f64 = 0.0,
+}
+
+priv fn add_joint(mut group: Joint, edges: [Edge], paint: Paint) {
+    let id = group.colors.len().to_u16()
+    let p = paint.pixels
+    let rgba = std.simd.f64x4.from_array([p[0].to_f64(), p[1].to_f64(), p[2].to_f64(), 255.0])
+    group.colors.push(rgba * lanes(p[3].to_f64() / 255.0))
+    for e in edges {
+        if e.a.y == e.b.y { continue }
+        group.edges.push(Edge { a: e.a, b: e.b, owner: id })
+        group.bottom = group.bottom.max(e.a.y).max(e.b.y)
+    }
+}
+
+priv fn flush_joint(mut g: Grid, mut dst: [u8]) {
+    let group = Joint {}
+    std.mem.swap(mut group, mut g.joint)
+    if group.edges.is_empty() { return }
+    sort_edges(mut group.edges)
+    let style = Brush { start: 0, end: 0 }
+    let first = group.edges[0]
+    if g.queue {
+        g.queue_size += group.edges.len()
+        if g.queue_size > MAX_QUEUED_ITEMS || g.commands.len() >= MAX_COMMANDS { return }
+        g.commands.push(.Path(PathDraw { edges: move group.edges, colors: move group.colors,
+            style, width: 0.0, a: first.a, b: first.b, top: first.a.y.min(first.b.y), bottom: group.bottom }))
+    } else {
+        scan(mut g, mut dst, group.edges, 0.0, Paint { style, pixels: [], a: first.a, b: first.b, colors: group.colors })
+    }
+}
+
+@derive(Copy)
+priv struct Inside { owner: u16, winding: i32 }
+
+// Active layers in painter order. Usually just one or two, irrespective
+// of the number of paths in a diagram. Return premultiplied RGBA in [0,255].
+priv fn cross_layer(mut stack: Vec<Inside>, colors: [simd<f64, 4>], hit: Hit) -> simd<f64, 4> {
+    let owner = hit.owner
+    let i = stack.len()
+    while i > 0 && stack[i - 1].owner > owner { i -= 1 }
+    if i > 0 && stack[i - 1].owner == owner {
+        stack[i - 1].winding += hit.winding
+        if stack[i - 1].winding == 0 {
+            for k in i..stack.len() { stack[k - 1] = stack[k] }
+            stack.truncate(stack.len() - 1)
+        }
+    } else {
+        let entry = Inside { owner, winding: hit.winding }
+        let k = stack.len()
+        stack.push(entry)
+        while k > i { stack[k] = stack[k - 1]; k -= 1 }
+        stack[i] = entry
+    }
+    let result = lanes(0.0)
+    let through = 1.0
+    let k = stack.len()
+    while k > 0 {
+        k -= 1
+        let c = colors[stack[k].owner.to_u64()]
+        result += c * lanes(through)
+        let alpha = std.simd.f64x4.lane(c, 3)
+        if alpha == 255.0 { break }
+        through *= 1.0 - alpha / 255.0
+    }
+    result
+}
+
+priv fn write_joint(mut dst: [u8], index: u64, value: simd<f64, 4>) {
+    let rgba = std.simd.f64x4.to_array(value)
+    if rgba[3] <= 0.0 { return }
+    for c in 0..4 {
+        let k = index * 4 + c
+        let v = rgba[c] + (1.0 - rgba[3] / 255.0) * dst[k].to_f64()
+        // Accumulating disjoint pieces can put a tie just below half.
+        dst[k] = (v + 1e-10).clamp(0.0, 255.0).round().to_u8()
+    }
+}
+
+priv fn joint_row(mut g: Grid, mut dst: [u8], y: u64, cuts: [f64], colors: [simd<f64, 4>]) {
+    if g.stacks.is_empty() {
+        g.stacks.reserve(23)
+        for _ in 0..23 { g.stacks.push([]) }
+    }
+    let pieces: [simd<f64, 4>; 23] = [lanes(0.0); 23]
+    let total = lanes(0.0)
+    let area = lanes(0.0)
+    let prev = 0.0
+    let left = g.left
+    let row = (y - g.origin) * g.w
+    for hit in g.hits {
+        let right = hit.x.to_u32().to_u64()
+        if right == left { area += total * lanes(hit.x - prev) }
+        else {
+            area += total * lanes((left + 1).to_f64() - prev)
+            write_joint(mut dst, row + left, area)
+            if std.simd.f64x4.lane(total, 3) > 1e-14 {
+                for x in left + 1..right { write_joint(mut dst, row + x, total) }
+            }
+            area = total * lanes(hit.x - right.to_f64())
+            left = right
+        }
+        prev = hit.x
+        let sub = hit.sub.to_u64()
+        let color = cross_layer(mut g.stacks[sub], colors, hit)
+        let part = color * lanes(cuts[sub + 1] - cuts[sub])
+        total += part - pieces[sub]
+        pieces[sub] = part
+    }
+    if left < g.right { write_joint(mut dst, row + left, area) }
+}

@@ -1,0 +1,184 @@
+namespace bloodflow
+
+// The pyramid contains *only* excess radiance, not the background, text or
+// other 2D annotations. Combine the levels from coarse to fine in linear RGB.
+priv struct Level { w: u64, h: u64, pixels: Vec<V3> }
+@derive(Copy)
+priv struct Effects { threshold: f64, intensity: f64, levels: u64, reinhard: bool }
+
+priv fn bright(rgb: V3, threshold: f64) -> V3 {
+    let peak = rgb.x.max(rgb.y).max(rgb.z)
+    if peak <= threshold { ZERO } else { rgb.scale(1.0 - threshold / peak) }
+}
+
+priv fn reduce_rows(src: [V3], hdr: [Radiance], w: u64, h: u64, threshold: f64, start: u64, mut pixels: [V3]) {
+    let dw = (w + 1) / 2
+    for y in start..start + pixels.len() / dw {
+        for x in 0..dw {
+            let sum = ZERO
+            for j in 0..2 {
+                let row = std.num.min(2 * y + j, h - 1) * w
+                for i in 0..2 {
+                    let k = row + std.num.min(2 * x + i, w - 1)
+                    sum = sum.plus(if hdr.is_empty() { src[k] } else { bright(hdr[k].rgb, threshold) })
+                }
+            }
+            pixels[(y - start) * dw + x] = sum.scale(0.25)
+        }
+    }
+}
+
+priv fn half_level(w: u64, h: u64) -> Level {
+    let dw = (w + 1) / 2
+    let dh = (h + 1) / 2
+    Level { w: dw, h: dh, pixels: Vec.filled<V3>(dw * dh, ZERO) }
+}
+
+// Bilinear reconstruction at the pixel centres, clamped at odd-sized edges.
+priv fn upsample(level: Level, x: u64, y: u64) -> V3 {
+    let x0 = (std.num.max(x, 1) - 1) / 2
+    let x1 = std.num.min((x + 1) / 2, level.w - 1)
+    let y0 = (std.num.max(y, 1) - 1) / 2 * level.w
+    let y1 = std.num.min((y + 1) / 2, level.h - 1) * level.w
+    let fx: f64 = if x % 2 == 0 { 0.75 } else { 0.25 }
+    let fy: f64 = if y % 2 == 0 { 0.75 } else { 0.25 }
+    let top = level.pixels[y0 + x0].scale(1.0 - fx).plus(level.pixels[y0 + x1].scale(fx))
+    let bot = level.pixels[y1 + x0].scale(1.0 - fx).plus(level.pixels[y1 + x1].scale(fx))
+    top.scale(1.0 - fy).plus(bot.scale(fy))
+}
+
+priv fn reconstruct(w: u64, small: Level, start: u64, mut pixels: [V3]) {
+    for i in 0..pixels.len() {
+        let p = start + i
+        pixels[i] = pixels[i].scale(0.45).plus(upsample(small, p % w, p / w).scale(0.55))
+    }
+}
+
+priv fn pyramid(mut level: Level, levels: u64) {
+    if levels > 1 && level.w > 1 && level.h > 1 {
+        let small = half_level(level.w, level.h)
+        reduce_rows(level.pixels, [], level.w, level.h, 0.0, 0, mut small.pixels)
+        pyramid(mut small, levels - 1)
+        reconstruct(level.w, small, 0, mut level.pixels)
+    }
+}
+
+priv fn parallel_pyramid(mut level: Level, levels: u64) needs { std.tasks.Tasks } {
+    // Avoid a pool dispatch per tiny mip level.
+    if level.pixels.len() < 16384 {
+        pyramid(mut level, levels)
+        return
+    }
+    if levels > 1 && level.w > 1 && level.h > 1 {
+        let small = half_level(level.w, level.h)
+        let size = small.w * 8
+        std.tasks.par_for_chunks_mut(mut small.pixels, size) { row, mut part =>
+            reduce_rows(level.pixels, [], level.w, level.h, 0.0, row * 8, mut part)
+        }
+        parallel_pyramid(mut small, levels - 1)
+        let width = level.w
+        std.tasks.par_for_chunks_mut(mut level.pixels, 4096) { chunk, mut part =>
+            reconstruct(width, small, chunk * 4096, mut part)
+        }
+    }
+}
+
+// A 1/4096-wide linear interval is narrower than one sRGB8 step even in
+// the linear toe. Each bucket therefore needs at most one comparison, not
+// three pow() calls per pixel. Use the reference transfer at exact ties.
+priv struct Transfer { lower: Vec<u8>, thresholds: Vec<f64> }
+
+priv fn transfer() -> Transfer {
+    let lower: Vec<u8> = []
+    let thresholds: Vec<f64> = []
+    for i in 0..255 {
+        let x = (i.to_f64() + 0.5) / 255.0
+        thresholds.push(if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) })
+    }
+    thresholds.push(2.0)
+    let level: u64 = 0
+    for i in 0..=4096 {
+        if thresholds[level] < i.to_f64() / 4096.0 { level += 1 }
+        lower.push(level.to_u8())
+    }
+    Transfer { lower: move lower, thresholds: move thresholds }
+}
+
+@inline(always)
+priv fn encode(table: Transfer, value: f64, reinhard: bool) -> u8 {
+    if value <= 0.0 { return 0 }
+    let x = if reinhard { value / (1.0 + value) } else { value.min(1.0) }
+    let low = table.lower[(x * 4096.0).to_u64()]
+    let distance = x - table.thresholds[low.to_u64()]
+    if distance.abs() < 1e-14 { return srgb(x) }
+    if distance > 0.0 { low + 1 } else { low }
+}
+
+priv fn srgb(x: f64) -> u8 {
+    let y = if x <= 0.0031308 { 12.92 * x } else { 1.055 * x.pow(1.0 / 2.4) - 0.055 }
+    (255.0 * y).round().to_u8()
+}
+
+priv fn linear(channel: f64) -> f64 {
+    let x = channel / 255.0
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+}
+
+priv fn finish_meshes(g: Grid, mut dst: [u8], hdr: [Radiance], effects: Effects, table: Transfer) {
+    let halo = half_level(g.w, g.h)
+    reduce_rows([], hdr, g.w, g.h, effects.threshold, 0, mut halo.pixels)
+    pyramid(mut halo, effects.levels)
+    composite(g.w, mut dst, 0, hdr, effects, table, halo)
+}
+
+priv fn parallel_finish(g: Grid, mut dst: [u8], hdr: [Radiance], effects: Effects, table: Transfer) needs { std.tasks.Tasks } {
+    let halo = half_level(g.w, g.h)
+    let size = halo.w * 8
+    std.tasks.par_for_chunks_mut(mut halo.pixels, size) { row, mut part =>
+        reduce_rows([], hdr, g.w, g.h, effects.threshold, row * 8, mut part)
+    }
+    parallel_pyramid(mut halo, effects.levels)
+    std.tasks.par_for_chunks_mut(mut dst, 65536) { chunk, mut part =>
+        composite(g.w, mut part, chunk * 16384, hdr, effects, table, halo)
+    }
+}
+
+priv fn composite(w: u64, mut dst: [u8], start: u64, hdr: [Radiance], effects: Effects, table: Transfer, halo: Level) {
+    // Below half an sRGB8 step even at the steepest part of the transfer
+    // curve, adding a halo to an existing byte cannot change that byte.
+    let cutoff = 0.5 / (255.0 * 12.92)
+    let background = Vec.filled<f64>(256, 0.0)
+    for i in 0..256 { background[i] = linear(i.to_f64()) }
+    for i in start..start + dst.len() / 4 {
+        let k = 4 * (i - start)
+        let covered = hdr[i].coverage
+        let bloom = upsample(halo, i % w, i / w).scale(effects.intensity)
+        if covered == 0.0 && bloom.x.max(bloom.y).max(bloom.z) < cutoff { continue }
+        let color = if covered > 0.0 { hdr[i].rgb.scale(1.0 / covered).plus(bloom) } else { ZERO }
+        let channels = [color.x, color.y, color.z]
+        let halo_rgb = [bloom.x, bloom.y, bloom.z]
+        for c in 0..3 {
+            let fg = encode(table, channels[c], effects.reinhard).to_f64()
+            let bg = dst[k + c]
+            // Never tone map vector colours. Bloom requires opaque backgrounds.
+            let behind = if covered < 1.0 && halo_rgb[c] >= cutoff {
+                encode(table, background[bg.to_u64()] + halo_rgb[c], false)
+            } else { bg }
+            dst[k + c] = (fg * covered + behind.to_f64() * (1.0 - covered)).round().to_u8()
+        }
+        dst[k + 3] = (255.0 * covered + dst[k + 3].to_f64() * (1.0 - covered)).round().to_u8()
+    }
+}
+
+test "sRGB buckets match the transfer curve at thresholds and across its toe" {
+    let table = transfer()
+    for i in 0..=65536 {
+        let x = i.to_f64() / 65536.0
+        assert encode(table, x, false) == srgb(x)
+        assert encode(table, x, true) == srgb(x / (1.0 + x))
+    }
+    for i in 0..255 {
+        let t = table.thresholds[i]
+        for x in [t - 1e-12, t, t + 1e-12] { assert encode(table, x, false) == srgb(x) }
+    }
+}
