@@ -1,86 +1,128 @@
 # Bloodflow
 
-An experimental CPU renderer for [Manim Community](https://github.com/ManimCommunity/manim), written in [Blood](https://blood-lang.org). Bloodflow converts Manim snapshots to RGBA frames. Manim handles the CLI, scene execution, images and movies. No GPU or Rust build is required.
+Bloodflow is an experimental CPU renderer for [Manim Community](https://github.com/ManimCommunity/manim), written in [Blood](https://blood-lang.org). It draws Manim's scene snapshots into RGBA frames. Manim still runs the scene, advances the animation and writes the movie.
 
-**Research preview for trusted scenes.** Bloodflow draws its own pixels; unsupported features raise an error rather than falling back to Cairo. Manim still needs its usual dependencies, including Cairo and Pango. This is not a pixel-identical replacement for Cairo.
+![A seven-lobed spirograph, a metallic trefoil wound with a glowing filament, and two intersecting translucent surfaces](docs/gallery.webp)
 
-## Run from source
+[Vector paths](examples/spirograph.py) · [Lighting and bloom](examples/knot.py) · [Translucent surfaces](examples/preview.py)
 
-Tested on Linux x86-64 with Python 3.12. Install Manim's system prerequisites and [uv](https://docs.astral.sh/uv/). Put the **Blood 0.0.26** compiler from the [release archive](https://github.com/anomalyco/blood/releases/tag/v0.0.26) on `PATH`, keeping its `share/` and `std-store/` alongside it. Blood 0.0.25 also works. No compiler is needed when installing a prebuilt wheel.
+The experiment is to see how far a software renderer can go on an ordinary multicore CPU. In the last picture, for instance, the two sheets repeatedly swap which one is in front. Bloodflow sorts their transparent layers at each sample rather than picking a drawing order for whole faces. No GPU is required.
 
-**Apple Silicon:** use macOS 15 or newer, Xcode Command Line Tools (`xcode-select --install`), and native arm64 Python and Blood (not Rosetta). Install the Manim build prerequisites with `brew install pkg-config cairo pango`. Check `blood --version` in the same shell you use for `uv sync`. After switching Blood versions, add `--reinstall-package manim-bloodflow` to the sync command below to rebuild the native library.
+**Research preview for trusted scenes.** Bloodflow draws its own pixels and doesn't fall back to Cairo. Expect differences, particularly at antialiased edges. Unsupported features can raise errors. See [what works and what doesn't](#scope).
+
+## Render your first scene
+
+Start in a fresh checkout. You'll need [uv](https://docs.astral.sh/uv/), Manim's [system dependencies](https://docs.manim.community/en/stable/installation.html) and the [Blood 0.0.28 compiler](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Extract the archive and add its directory to `PATH`, keeping `share/` and `std-store/` next to `blood`. The build also accepts 0.0.25 and 0.0.26.
+
+- **Linux x86-64:** use Clang 16 or newer. On Ubuntu 24.04, install `clang pkg-config libcairo2-dev libpango1.0-dev`. If Blood warns about your Clang version, use `BLOOD_CC` to select another compiler; we tested with Clang 22.1.8.
+- **Apple Silicon:** use macOS 15 or newer, `xcode-select --install`, and `brew install pkg-config cairo pango`. Use native arm64 Python and Blood, not Rosetta.
+- Linux ARM64 is unverified. Windows isn't supported.
+
+From the repository root:
 
 ```sh
+blood --version
 uv sync --python 3.12 --extra host
 source .venv/bin/activate
-manim -ql examples/spirograph.py Spirograph       # short 2D movie, no TeX
-manim -s examples/spirograph.py Spirograph        # final frame
-python examples/preview.py                        # four PNGs, no TeX
-BLOOD_THREADS=8 python examples/knot.py --movie --parallel
+manim -ql examples/spirograph.py Spirograph
 ```
 
-The `host` extra installs **unmodified upstream Manim** at [055931a09](https://github.com/ManimCommunity/manim/commit/055931a096e04edc2da0238bfe3d2faef9f6dbac). That commit and the older PyPI release both identify as 0.22.1, but the latter lacks the snapshot API. Use a fresh environment. When using `uv run`, include `--extra host` as well. If you already have compatible Manim installed, `pip install .` builds just the companion package without replacing your host.
+This renders a short movie without TeX. For the other pictures, run `python examples/knot.py` for the trefoil in `media/` and `python examples/preview.py` for four PNGs in the current directory.
 
-### Use from Python or the Manim CLI
+**Why `--extra host`?** Bloodflow needs Manim's snapshot API. The extra installs [a tested upstream commit](https://github.com/ManimCommunity/manim/commit/055931a096e04edc2da0238bfe3d2faef9f6dbac). That commit and the older PyPI release both report version 0.22.1, but the PyPI release lacks snapshots. With `uv run`, include `--extra host` there too. If you already have compatible Manim in another environment, `uv pip install .` builds just Bloodflow without replacing Manim.
+
+## Use it in your own scene
+
+The example above passes a `Blood` factory to the scene constructor. Each scene gets its own renderer. You can also keep the scene independent of Bloodflow and choose the renderer when you run it:
 
 ```python
 from manim import Circle, Create, Scene
-from manim_bloodflow import Blood
 
 
 class Example(Scene):
-    def __init__(self, **kwargs):
-        kwargs.setdefault("renderer", Blood(parallel=True))
-        super().__init__(**kwargs)
-
     def construct(self):
         self.play(Create(Circle()))
+
+
+if __name__ == "__main__":
+    from manim_bloodflow import Blood
+
+    Example(renderer=Blood(parallel=True)).render()
 ```
 
-Save as `scene.py` and run `manim -ql scene.py Example`, or call `Example(renderer=Blood()).render()` from Python. `Blood` is a factory; each scene gets its own `BloodRenderer`. Upstream's `--renderer` option currently accepts built-ins only. Bloodflow does not patch the CLI or register a slug.
+Save this as `scene.py` and run `BLOOD_THREADS=4 python scene.py`. The `__main__` block only runs when you execute the file directly. With the Manim CLI, the same scene uses whichever renderer Manim selects.
 
-| Option | Default | Effect |
+### Selecting Bloodflow from the Manim CLI
+
+**Requires [Manim PR #5288](https://github.com/ManimCommunity/manim/pull/5288) or a revision of `main` that includes it.** The pinned `host` extra predates renderer discovery. The Python example above works without that PR.
+
+Bloodflow registers `Blood.from_config` in the `manim.renderers` entry point group. With a discovery-capable Manim installed, try:
+
+```sh
+manim -ql --renderer=bloodflow scene.py Example
+manim -s --renderer=bloodflow --renderer-option samples=4 examples/preview.py Glass
+```
+
+To make this the default for a project, put the following in `manim.cfg`:
+
+```ini
+[CLI]
+renderer = bloodflow
+
+[renderer.bloodflow]
+parallel = true
+samples = 4
+```
+
+Repeat `--renderer-option KEY=VALUE` to override individual settings. Use `true` or `false` for booleans. A scene that explicitly passes a factory, like `Spirograph`, takes precedence over CLI selection.
+
+## Options
+
+The names are the same in `Blood(...)` and `manim.cfg`.
+
+| Option | Python default | Effect |
 | --- | --- | --- |
-| `parallel` | `False` | Use a native worker pool. Set `BLOOD_THREADS` **before** launching Python; the count includes the caller. |
-| `shared_edges` | `False` | Joint coverage for adjacent solid vector paints. Better seams, but static pixel caches are disabled. |
+| `parallel` | `False` | Enable native workers. Set `BLOOD_THREADS` before starting Python. The count includes the caller. |
+| `shared_edges` | `False` | Resolve adjacent solid vector paints together to reduce seams. Disables reuse of flattened pixel layers. |
 | `samples` | `1` | Use `4` for finer mesh silhouettes and depth-tested strokes. Independent of shared edges. |
 | `bloom` | `0.0` | HDR mesh glow intensity. Requires an opaque background. |
-| `threshold`, `levels` | `1.0`, `5` | Bloom threshold and number of pyramid levels. |
-| `reinhard` | `False` | Tone-map the mesh layer before vector overlays. |
+| `threshold`, `levels` | `1.0`, `5` | Bloom threshold and number of pyramid levels (1–12). |
+| `reinhard` | `False` | Tone-map the mesh layer before drawing vector overlays. |
 
 ## Scope
 
-- Cubic paths, compound fills, cap and join styles, gradients, affine images and fields, point stamps, and secondary camera views.
-- Depth-tested triangles, near clipping, perspective-correct texture sampling, lighting, translucent layers, face outlines and fixed overlays. With a perspective camera and a mesh, `set_sort_by_depth(True)` also supports opaque round strokes and convex planar fills.
-- Not supported: nested views, background image files, perspective-warped images, non-depth-tested meshes, arbitrary 3D path fills or general vector interleaving within a depth pass. Gradients, images and round distance strokes interrupt shared coverage. No interactive OpenGL window.
-- Private Manim helpers for projection, paints, lighting and reuse are the main compatibility risks. The Python/native packet formats are private too.
+- **2D:** cubic paths, compound fills, cap and join styles, gradients, affine images and fields, point stamps, and secondary camera views.
+- **3D:** depth-tested triangles, near clipping, perspective-correct textures, lighting, translucent layers, face outlines and fixed overlays. With a perspective camera and a mesh, `set_sort_by_depth(True)` also supports opaque round strokes and convex planar fills.
+- **Not supported:** nested views, background image files, perspective-warped images, non-depth-tested meshes, arbitrary 3D path fills or general vector interleaving within a depth pass. No interactive OpenGL window.
 
-See [rendering internals](docs/RENDERING.md) and [the frame audit](docs/AUDIT.md) for numerical probes, remaining differences, performance and reproduction instructions.
+On the [paired frame audit](docs/AUDIT.md), the default renderer differed from Cairo beyond Manim's strict tolerance in 205 of 233 cases. That count includes small coverage differences and scenes with different depth ordering. It isn't a count of crashes, nor a claim of visual equivalence. The [rendering notes](docs/RENDERING.md) explain the algorithms and trade-offs. Bloodflow uses private Manim helpers for projection, paints, lighting and reuse; changes upstream can break the adapter.
 
 ## Development
 
 ```sh
 (cd blood && blood check && blood lint && blood test --release)
-uv sync --extra host --reinstall-package manim-bloodflow  # rebuild after native edits
+uv sync --extra host --reinstall-package manim-bloodflow  # after native edits or compiler changes
 BLOOD_THREADS=4 .venv/bin/python -m pytest -q
 .venv/bin/ruff check && .venv/bin/ruff format --check
-uv build  # sdist, then a host-platform wheel built from the sdist
+uv build
 ```
 
-The wheel contains the Python adapter and one generic-CPU shared library. The build hook never bundles a pre-existing development binary. In a separate environment, install a local wheel with its compatible host:
+`uv build` builds a source distribution and then a wheel from it. The wheel contains the Python adapter and one freshly built generic-CPU shared library. Installing the wheel doesn't require Blood. Nothing is published to PyPI.
+
+To test a local wheel in another environment, start with a single wheel in `dist/`:
 
 ```sh
 uv venv --python 3.12 /tmp/bloodflow-test
-wheel=$(realpath dist/*-py3-none-*.whl)  # start with an empty dist/ before uv build
+wheel=$(realpath dist/*-py3-none-*.whl)
 uv pip install --python /tmp/bloodflow-test/bin/python "manim-bloodflow[host] @ file://$wheel"
 /tmp/bloodflow-test/bin/manim -ql examples/spirograph.py Spirograph
 ```
 
-On Linux inspect `uvx auditwheel show dist/*-linux_*.whl` before distribution; repair to the reported platform floor, not a guessed one. Apple Silicon has been tried locally; Linux ARM64 is unverified. Windows is not supported. Nothing is published to PyPI.
+On Linux inspect `uvx auditwheel show dist/*-linux_*.whl` before distribution; repair to the reported platform floor, not a guessed one.
 
 ### Benchmarks
 
-From the activated environment in the repository root (the 2D suite needs LaTeX and dvisvgm):
+The [timing table](docs/AUDIT.md#build-and-timing-checks) includes both wins and losses against Cairo. To run the benchmarks from an activated environment in the repository root (the 2D suite needs LaTeX and dvisvgm):
 
 ```sh
 python -m benchmarks.bench_scenes --width 1920 --frames 10 --parallel --stages
@@ -88,7 +130,7 @@ python -m benchmarks.bench_scaling --workers 1 8 --cairo --save /tmp/scaling.jso
 python -m benchmarks.bench_scaling --workers 1 8 --suite 2d --shared-edges
 ```
 
-`--stages` separates snapshot extraction, Python preparation and native calls. The scaling harness measures renderer calls only, checks output digests outside the timer and runs each pool size in a fresh process. Don't combine large pools with many parallel scene jobs.
+`--stages` separates snapshot extraction, Python preparation and native calls. The scaling harness measures renderer calls only, checks Bloodflow output digests outside the timer and runs each pool size in a fresh process. Don't combine large pools with many parallel scene jobs.
 
 ## License
 
