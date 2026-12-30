@@ -1,14 +1,34 @@
 # Bloodflow
 
+[![Installed wheel](https://github.com/behackl/manim-bloodflow/actions/workflows/test.yml/badge.svg)](https://github.com/behackl/manim-bloodflow/actions/workflows/test.yml)
+
 Bloodflow is an experimental CPU renderer for [Manim Community](https://github.com/ManimCommunity/manim), written in [Blood](https://blood-lang.org). It draws Manim's scene snapshots into RGBA frames. Manim still runs the scene, advances the animation and writes the movie.
 
 ![A seven-lobed spirograph, a metallic trefoil wound with a glowing filament, and two intersecting translucent surfaces](docs/gallery.webp)
 
 [Vector paths](examples/spirograph.py) · [Lighting and bloom](examples/knot.py) · [Translucent surfaces](examples/preview.py)
 
-The experiment is to see how far a software renderer can go on an ordinary multicore CPU. In the last picture, for instance, the two sheets repeatedly swap which one is in front. Bloodflow sorts their transparent layers at each sample rather than picking a drawing order for whole faces. No GPU is required.
+In the last picture, the two sheets repeatedly swap which one is in front. Bloodflow sorts their transparent layers at each sample rather than picking a drawing order for whole faces. No GPU is required.
 
-**Research preview for trusted scenes.** Bloodflow draws its own pixels and doesn't fall back to Cairo. Expect differences, particularly at antialiased edges. Unsupported features can raise errors. See [what works and what doesn't](#scope).
+**Research preview for trusted scenes.** Bloodflow draws its own pixels and doesn't fall back to Cairo. Expect differences, particularly at antialiased edges. Unsupported features can raise errors. See [what works and what doesn't](#scope) and [how fast it is](#how-fast-is-it).
+
+## Why Blood?
+
+Bloodflow started as an experiment in drawing Manim scenes in a terminal. The terminal is gone, but one question stuck: how far can a software renderer written in a new systems language go on an ordinary multicore CPU?
+
+Blood compiles the rasterizer, mesh pipeline, lighting and compositing to native code. Its worker pool can split a frame across CPU cores. Python turns Manim snapshots into drawing commands and hands the finished frames back to Manim.
+
+## Which Manim do I need?
+
+For a first render, use `--extra host` as shown below. It installs a tested Manim revision with the snapshot API Bloodflow needs.
+
+| Manim | `Scene(renderer=Blood())` | `--renderer=bloodflow` |
+| --- | :---: | :---: |
+| PyPI 0.22.1 or 0.30.0a1 | No | No |
+| [Pinned `host` revision](https://github.com/ManimCommunity/manim/commit/055931a096e04edc2da0238bfe3d2faef9f6dbac) | Yes | No |
+| [Renderer discovery branch (PR #5288)](https://github.com/ManimCommunity/manim/pull/5288) | Yes | Yes |
+
+The pinned revision also reports version 0.22.1. The version string alone won't tell you whether snapshots are available.
 
 ## Render your first scene
 
@@ -32,7 +52,7 @@ manim -ql examples/spirograph.py Spirograph
 
 This renders a short movie without TeX. For the other pictures, run `python examples/knot.py` for the trefoil in `media/` and `python examples/preview.py` for four PNGs in the current directory.
 
-**Why `--extra host`?** Bloodflow needs Manim's snapshot API. The extra installs [a tested upstream commit](https://github.com/ManimCommunity/manim/commit/055931a096e04edc2da0238bfe3d2faef9f6dbac). That commit and the older PyPI release both report version 0.22.1, but the PyPI release lacks snapshots. With `uv run`, include `--extra host` there too. If you already have compatible Manim in another environment, `uv pip install .` builds just Bloodflow without replacing Manim.
+If you use `uv run`, include `--extra host` there too. If you already have compatible Manim in another environment, activate it and run `uv pip install .` to build just Bloodflow without replacing Manim.
 
 ## Use it in your own scene
 
@@ -53,16 +73,17 @@ if __name__ == "__main__":
     Example(renderer=Blood(parallel=True)).render()
 ```
 
-Save this as `scene.py` and run `BLOOD_THREADS=4 python scene.py`. The `__main__` block only runs when you execute the file directly. With the Manim CLI, the same scene uses whichever renderer Manim selects.
+Save this as `scene.py` and run `BLOOD_THREADS=4 python scene.py` (in PowerShell, `$env:BLOOD_THREADS = "4"; python scene.py`). The `__main__` block only runs when you execute the file directly. With the Manim CLI, the same scene uses whichever renderer Manim selects.
 
 ### Selecting Bloodflow from the Manim CLI
 
-**Requires [Manim PR #5288](https://github.com/ManimCommunity/manim/pull/5288) or a revision of `main` that includes it.** The pinned `host` extra predates renderer discovery. The Python example above works without that PR.
+**Requires Manim with [renderer discovery](https://github.com/ManimCommunity/manim/pull/5288).** The pinned `host` extra supports the Python example above, but not CLI selection.
 
-Bloodflow registers `Blood.from_config` in the `manim.renderers` entry point group. With a discovery-capable Manim installed, try:
+With discovery, your scene doesn't need to import Bloodflow. Manim finds `Blood.from_config` through the installed `manim.renderers` entry point. Run these commands in the environment where you installed both packages:
 
 ```sh
 manim -ql --renderer=bloodflow scene.py Example
+BLOOD_THREADS=8 manim -ql --renderer=bloodflow --renderer-option parallel=true scene.py Example
 manim -s --renderer=bloodflow --renderer-option samples=4 examples/preview.py Glass
 ```
 
@@ -100,6 +121,25 @@ The names are the same in `Blood(...)` and `manim.cfg`.
 
 On the [paired frame audit](docs/AUDIT.md), the default renderer differed from Cairo beyond Manim's strict tolerance in 205 of 233 cases. That count includes small coverage differences and scenes with different depth ordering. It isn't a count of crashes, nor a claim of visual equivalence. The [rendering notes](docs/RENDERING.md) explain the algorithms and trade-offs. Bloodflow uses private Manim helpers for projection, paints, lighting and reuse; changes upstream can break the adapter.
 
+## How fast is it?
+
+![At 1080p, eight-thread Bloodflow leads single-thread Cairo on the trefoil, sphere, dots, moving math and dense plot. Cairo wins on the translucent cube.](docs/timings.svg)
+
+We timed **renderer calls** on the same scenes, excluding scene updates, snapshot creation and video encoding. The bars compare eight Bloodflow threads with Cairo pinned to one logical CPU. The table includes single-thread Bloodflow too.
+
+| Scene at 1080p | Cairo | Bloodflow · 1 thread | Bloodflow · 8 threads |
+| --- | ---: | ---: | ---: |
+| Trefoil | 256.96 ms | 39.22 ms | **8.59 ms** |
+| Sphere (64 × 48) | 116.88 ms | 24.30 ms | **4.78 ms** |
+| 600 dots | 13.38 ms | 2.67 ms | **1.86 ms** |
+| Moving math | 18.94 ms | 11.28 ms | **3.96 ms** |
+| Dense plot | 8.30 ms | 7.64 ms | **2.52 ms** |
+| Translucent cube | **1.93 ms** | 67.84 ms | 9.53 ms |
+
+**Why does the cube flip the result?** Cairo shades six faces at their centers and paints them back to front. Bloodflow computes lighting and depth for both the front and back surfaces at each covered sample. Per-sample depth matters when surfaces intersect, but a convex cube has no such intersections. On the trefoil, Cairo has thousands of faces to turn into paths. The two renderers don't produce identical pictures.
+
+Medians over ten frames after two warm-ups on a Ryzen 7 7700X, Linux x86-64, Blood 0.0.28, generic CPU wheel. [Measurement notes](docs/AUDIT.md#build-and-timing-checks) · [Run the benchmarks](#benchmarks)
+
 ## Development
 
 [CI](https://github.com/behackl/manim-bloodflow/actions/workflows/test.yml) tests the minimum Blood version on Linux and the recommended version on Linux, Apple Silicon and Windows x86-64. A separate Linux run each Monday tries the latest release. To run that check manually, select **Run workflow** and enable **Test only the latest Blood release on Linux**.
@@ -127,7 +167,7 @@ On Linux inspect `uvx auditwheel show dist/*-linux_*.whl` before distribution; r
 
 ### Benchmarks
 
-The [timing table](docs/AUDIT.md#build-and-timing-checks) includes both wins and losses against Cairo. To run the benchmarks from an activated environment in the repository root (the 2D suite needs LaTeX and dvisvgm):
+From an activated environment in the repository root (the 2D suite needs LaTeX and dvisvgm):
 
 ```sh
 python -m benchmarks.bench_scenes --width 1920 --frames 10 --parallel --stages
