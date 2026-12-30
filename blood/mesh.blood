@@ -36,7 +36,7 @@ priv struct Material {
     texture: u32 = 0, lit: bool, translucent: bool = false, facing: bool = false,
 }
 @derive(Copy)
-priv struct Camera { w: u64, h: u64, sx: f64, sy: f64, focal: f64, ambient: V3 }
+priv struct Camera { w: u64, h: u64, sx: f64, sy: f64, focal: f64, ambient: V3, preprojected: bool = false }
 priv struct Texture { w: u64, h: u64, pixels: Vec<u8> }
 // Texture replaces vertex RGB, so the same varying holds (u, v, 0) through
 // near-plane clipping and perspective-correct interpolation.
@@ -92,7 +92,7 @@ priv fn shade(cam: Camera, lights: [Light], mat: Material, v: Vertex) -> V3 {
 }
 
 priv fn project(cam: Camera, move v: Vertex) -> Projected {
-    let inv_w = if cam.focal == 0.0 { 1.0 } else { cam.focal / (cam.focal - v.pos.z).max(cam.focal * 0.0001) }
+    let inv_w = if cam.focal == 0.0 || cam.preprojected { 1.0 } else { cam.focal / (cam.focal - v.pos.z).max(cam.focal * 0.0001) }
     let p = Point {
         x: cam.w.to_f64() * 0.5 + cam.sx * inv_w * v.pos.x,
         y: cam.h.to_f64() * 0.5 - cam.sy * inv_w * v.pos.y,
@@ -576,10 +576,11 @@ priv fn mesh_layer(mut g: Grid, mut dst: [u8], mut r: std.bytes.Reader) -> Scene
         let emission = vec3(mut r)?
         if roughness < 0.0 || roughness > 1.0 || metallic < 0.0 || metallic > 1.0 { fail BadPacket {} }
         // Camera-facing vertices are already shifted to the projected anchor.
-        // Their offsets stay unscaled, but they share the scene's depth buffer.
+        // Keep offsets unscaled but retain the scene focal distance so both
+        // triangles and their original outline edges clip at the world near plane.
         let facing = (flags & 16) != 0
         let view = cam
-        if facing { view.focal = 0.0; view.sx /= zoom; view.sy /= zoom }
+        if facing { view.preprojected = true; view.sx /= zoom; view.sy /= zoom }
         let mat = Material { group, lit, roughness, metallic, emission, translucent, facing }
         if (flags & 8) != 0 {
             let w = word(mut r)?

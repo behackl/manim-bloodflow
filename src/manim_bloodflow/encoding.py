@@ -45,11 +45,10 @@ def _points(node, config, scale, offset):
     points = cloud.points
     if not len(points) or cloud.stroke_width <= 0:
         return b""
-    transform = getattr(node, "transform", None)
-    if transform is not None:
-        from manim.renderer.snapshot import placed_points
-
-        points = placed_points(points, transform)
+    # Manim projects a nonfinite cloud to one zero point, which would
+    # broadcast to every stamp when writing the packet.
+    if not np.isfinite(points).all():
+        raise CapabilityError("Bloodflow requires finite point coordinates")
     size = (config.pixel_width + config.pixel_height) / sum(config.reference_pixel_size)
     side = max(1, int(1 + (cloud.stroke_width - 1) * size))
     xy = display_points(config.camera, node, points)[:, :2] * scale + offset

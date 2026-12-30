@@ -55,14 +55,18 @@ priv fn deviation(p: V3, a: V3, d: V3) -> f64 {
 
 priv fn depth_curve(mut bins: Bins, path: DepthPath, a: V3, b: V3, c: V3, d: V3, depth: u64) fails { BadPacket } {
     let cam = path.cam
+    let near = cam.focal * 0.9999
+    let hidden = cam.focal > 0.0 && a.z.min(b.z).min(c.z).min(d.z) > near
+    // A hidden boundary can still span a visible wedge from the fill anchor.
+    // For a convex planar fill its chord clips to the same wedge as the curve.
+    if hidden && (path.radius > 0.0 || bins.vertices[path.anchor].v.pos.z > near) { return }
     let scale = cam.sx.max(cam.sy)
     if cam.focal > 0.0 {
-        if a.z.min(b.z).min(c.z).min(d.z) > cam.focal * 0.9999 { return }
         let z = a.z.max(b.z).max(c.z).max(d.z)
         scale *= cam.focal / (cam.focal - z).max(cam.focal * 0.0001)
     }
     let limit = 0.01 / (scale * scale)
-    if depth == 12 || (deviation(b, a, d) <= limit && deviation(c, a, d) <= limit) {
+    if hidden || depth == 12 || (deviation(b, a, d) <= limit && deviation(c, a, d) <= limit) {
         if path.radius > 0.0 { capsule(mut bins, path, a, d)? }
         else {
             let u = path_vertex(mut bins, path, a)?

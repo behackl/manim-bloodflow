@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 
 # Invalidate cached animation segments when pixel semantics change.
-RENDER_REVISION = 7
+RENDER_REVISION = 8
 
 LIBRARY = Path(__file__).with_name(
     "libbloodflow" + {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so")

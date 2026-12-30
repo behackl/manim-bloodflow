@@ -3,7 +3,7 @@ namespace bloodflow
 // Keep in sync with native.py. A stale editable build must not decode a
 // newer command stream or reuse animation segments from a different revision.
 @export("bf_revision_v1")
-pub fn revision() -> i32 { 7 }
+pub fn revision() -> i32 { 8 }
 
 priv fn valid_size(w: u64, h: u64, bytes: u64) -> bool {
     w > 0 && h > 0 && w <= 8192 && h <= 8192 && w * h <= 16_777_216 && bytes == w * h * 4

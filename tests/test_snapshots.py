@@ -23,6 +23,7 @@ from manim import (
     MultiCamera,
     PbrMaterial,
     PMobject,
+    Polygon,
     Scene,
     Sphere,
     Square,
@@ -169,6 +170,11 @@ class SnapshotTest(unittest.TestCase):
             assert frame[row, 77].tolist() == [0, 0, 0, 255]
             assert (frame[:, :, 0] > 0).sum() == (15 if row in (0, 90) else 25)
 
+    def test_nonfinite_point_does_not_move_the_whole_cloud_to_the_origin(self):
+        cloud = PMobject().add_points(np.array([[np.nan, 0, 0], [3.0, 0, 0]]))
+        with pytest.raises(CapabilityError, match="finite"):
+            self.image(cloud)
+
     def test_truncated_point_set_rejected(self):
         cloud = PMobject().add_points(np.array([[0.0, 0.0, 0.0]]))
         nodes, cfg = self.builder.build(self.scene.camera, [cloud])
@@ -209,27 +215,6 @@ class SnapshotTest(unittest.TestCase):
                 np.testing.assert_array_equal(
                     self.image(a, b, options=options), self.image(b, options=options)
                 )
-
-    def test_transformed_normals_match_baked_mesh(self):
-        sphere = Sphere(resolution=(8, 8), material=PbrMaterial())
-        nodes, cfg = self.builder.build(self.scene.camera, [self.scene.light, sphere])
-        (node,) = nodes
-        if not hasattr(node, "transform"):
-            self.skipTest("paint-material supplies world-space geometry")
-        renderer = Blood().create()
-        self.addCleanup(renderer.close)
-        for scale in [(3, 1, 1), (2, 1, 0), (-1, 2, 1)]:
-            placed = node._replace(transform=np.diag([*scale, 1.0]))
-            baked = node._replace(
-                key=None,
-                transform=None,
-                payload=node.payload._replace(points=node.payload.points * scale),
-            )
-            expected = renderer.render([baked], cfg).pixels()
-            assert expected[:, :, :3].any()
-            np.testing.assert_array_equal(
-                renderer.render([placed], cfg).pixels(), expected
-            )
 
     def test_open_caps_and_depth_stroke_limit(self):
         images = {}
@@ -436,6 +421,27 @@ class SnapshotTest(unittest.TestCase):
                     assert image[45, 80, :3].tolist() == [188, 0, 188]
                 other = self.image(plane, path, options=replace(opts, parallel=True))
                 np.testing.assert_array_equal(other[:, [75, 85]], image[:, [75, 85]])
+
+    def test_depth_fill_clips_the_fan_not_just_the_boundary(self):
+        # Only the first corner is visible. The opposite edge is entirely
+        # behind the eye, but its fan triangle supplies the whole fill.
+        points = [(0, -2, 0), (3, 2, 25), (-3, 2, 25)]
+        plane = triangle(-2, "#0000FF").scale(2)
+        mesh = triangle(0, "#FF0000")
+        mesh.points = np.array(points, dtype=float)
+        for opts in (Blood(samples=1), Blood(samples=4, parallel=True)):
+            expected = self.image(plane, mesh, options=opts)
+            assert expected[45, 80, 0] == 255
+            for i in range(3):
+                path = Polygon(
+                    *(points[i:] + points[:i]),
+                    stroke_width=0,
+                    fill_color="#FF0000",
+                    fill_opacity=1,
+                ).set_sort_by_depth(True)
+                np.testing.assert_array_equal(
+                    self.image(plane, path, options=opts), expected
+                )
 
     def test_stroke_depth_is_perspective_correct_and_clipped(self):
         # A screen-space midpoint between z=-10 and z=10 (focal 20)
@@ -753,6 +759,23 @@ class SnapshotTest(unittest.TestCase):
         img = self.image(mesh)
         assert img[45, 103, 0] == 255
         assert img[45, 75, 0] == 0
+
+    def test_facing_mesh_and_outline_clip_at_world_near_plane(self):
+        # Centre both anchors on the optical axis, so projection cannot
+        # move the hidden triangle offscreen instead of clipping it.
+        hidden = [triangle(z).shift([0, -0.5, 0]) for z in (20, 25)]
+        mesh = triangle([20.5, 20.5, 0], "#0000FF").shift([0, -0.5, 0])
+        mesh.set_stroke(color="#FF0000", width=60, opacity=1)
+        self.scene.add_fixed_orientation_mobjects(*hidden, mesh)
+        self.scene.set_camera_orientation(phi=0, theta=-np.pi / 2, zoom=2)
+        for opts in (Blood(samples=1), Blood(samples=4, parallel=True)):
+            assert not self.image(*hidden, options=opts)[:, :, :3].any()
+            img = self.image(mesh, options=opts)
+            # The side stays outlined at its unscaled position. The hidden
+            # base must not bleed onto the cut, which lies in row 72.
+            assert img[45, 65, :3].tolist() == [255, 0, 0]
+            assert img[71, 80, :3].tolist() == [0, 0, 255]
+            assert not img[73:, :, :3].any()
 
     def test_transparent_vector_frames_are_straight_even_after_reuse(self):
         camera = Scene(renderer=Blood()).camera

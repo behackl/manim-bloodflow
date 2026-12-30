@@ -166,23 +166,6 @@ def _mesh(node, camera, previous, keep):
     if usable:
         keep[geo_key] = data
         keep[rgb_key] = linear
-    # On wire-format, geometry is local; upstream Manim supplies
-    # world coordinates directly. Keep the cached arrays local.
-    transform = getattr(node, "transform", None)
-    if transform is not None:
-        from manim.renderer._mesh import cofactors
-        from manim.renderer.snapshot import placed_points
-
-        points = placed_points(points, transform)
-        basis = np.asarray(transform, dtype=float)[:3, :3]
-        normal = cofactors(basis)
-        # A flattening can change which vertices coincide. Rebuild normals
-        # there; otherwise restore unit length *before* interpolation.
-        if abs(basis[0] @ normal[0]) <= 1e-12 * np.abs(basis).max() ** 3:
-            normals = vertex_normals(points, mesh.triangles)
-        else:
-            normals = normals @ normal.T
-            normals /= np.linalg.norm(normals, axis=1, keepdims=True)
     # Preserve the compact opaque format. Outlines carry polygon boundaries,
     # never the internal diagonals of the triangulation.
     alpha = linear.shape[1] == 4
@@ -309,6 +292,15 @@ def mesh_packet(ordered, config, opt, bg, previous, resources, pictures):
     # Split the vector list at each such mesh, preserving submission order.
     for node in ordered:
         if isinstance(node.payload, RMesh):
+            # A billboard has no projected anchor at or behind the eye.
+            # Once placed, its individual faces still clip in world depth.
+            if (
+                isinstance(node.placement, FacingCamera)
+                and cam.focal_distance is not None
+            ):
+                anchor = node.placement.center - cam.center
+                if cam.rotation[2] @ anchor >= cam.focal_distance:
+                    continue
             mesh = _mesh(node, cam, previous, resources)
             if node.is_fixed_in_frame:
                 if meshes:
