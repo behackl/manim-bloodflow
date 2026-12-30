@@ -50,34 +50,17 @@ python -m benchmarks.bench_scaling --workers 1 8 16 --width 3840 --frames 5 --su
 
 ## Native input
 
-The internal `bloodflow-terminal` executable lives next to the installed `terminal.py`. The `bloodflow play` command uses only the raw frame mode. In live playback both Manim renderers supply a frame through the same private `_RunListener` hook. For a still we use `Manager.evaluate` and the public image API. Python premultiplies the resulting straight RGBA against black and sends one small terminal-resolution frame per update. A frozen wait is drawn once, then held for its requested duration. Manim itself doesn't need to know about ANSI cells.
-
-The executable has no Blood package dependencies. It accepts either a vector
-stream or raw RGBA frames on standard input:
+Each native call borrows one little-endian packet and a caller-owned pixel buffer.
+There is no transport framing or padding. For a flat frame the layout is:
 
 ```text
-bloodflow-terminal [--vector] COLS ROWS braille|blocks|plain|rgba [LEFT TOP]
-```
-
-Dimensions are `2*COLS` by `4*ROWS` dots. Raw frames are RGBA8, top row
-first, no padding, RGB already composited. `rgba` writes the premultiplied
-pixels rather than terminal text. With no offsets text output consists of
-whole newline-terminated rows. Supplying zero-based `LEFT TOP` enables
-absolute cursor positioning and differential updates. The producer controls
-timing and terminal setup/cleanup.
-
-`--vector` takes a sequence of length-prefixed `BFC1` packets (little-endian,
-no padding). This is a private experiment, not the WGPU wire format.
-
-```text
-frame    := u32 payload_bytes, payload                   # max 64 MiB
 payload  := "BFC1", background RGBA8, path*
 path     := u32 contours, f32 back_width, f32 stroke_width,
             point gradient_start, point gradient_end,
             paint back, paint fill, paint stroke, contour[contours]
 paint    := u32 stops, RGBA8[stops]                      # 0 = disabled
 contour  := u32 curves, point start, (point c1, point c2, point end)[curves]
-point    := f32 x, f32 y                                 # dots from top left
+point    := f32 x, f32 y                                 # pixels from top left
 ```
 
 The **contour** marker `0xfffffffb` enables shared solid coverage through the end of this vector list. A **contour** prefix `0xfffffffc` introduces four style bytes (background cap,

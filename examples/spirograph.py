@@ -22,12 +22,18 @@ from manim import (
     linear,
 )
 
+from manim_bloodflow import Blood
+
 
 def arm(angle):
     return np.array([np.cos(angle), np.sin(angle), 0.0])
 
 
 class Spirograph(Scene):
+    def __init__(self, **kwargs):
+        kwargs.setdefault("renderer", Blood())
+        super().__init__(**kwargs)
+
     def construct(self):
         def joint(t):
             return 2.15 * arm(3 * t)

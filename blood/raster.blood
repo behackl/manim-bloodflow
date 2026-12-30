@@ -1,7 +1,6 @@
 namespace bloodflow
 
-// A pixel here is one Braille dot, not one character. All curve and paint
-// coordinates have already been projected into this grid by the scene camera.
+// Curve and paint coordinates are in projected pixel space.
 @derive(Copy)
 pub struct Point { x: f64, y: f64 }
 
@@ -380,12 +379,6 @@ priv fn point(mut r: std.bytes.Reader) -> Point fails { BadPacket } {
     Point { x, y }
 }
 
-priv fn raster(w: u64, h: u64, packet: [u8]) -> Vec<u8> fails { BadPacket } {
-    let rgba = Vec.filled<u8>(w * h * 4, 0)
-    raster_into(w, h, packet, mut rgba)?
-    move rgba
-}
-
 priv fn raster_into(w: u64, h: u64, packet: [u8], mut dst: [u8]) fails { BadPacket } {
     let r = std.bytes.Reader.new(packet)
     let .Some(magic) = r.take(4) else { fail BadPacket {} }
@@ -728,8 +721,9 @@ test "translucent gradient strokes composite only once at joins" {
 }
 
 test "reject incomplete paths and non-finite packet coordinates" {
-    assert (try raster(2, 4, b"BFC1\0\0\0\0\x01")).is_err()
-    assert (try raster(2, 4, b"BFC1\0\0\0\0\x01\0\0\0\0\0\x80\x7f")).is_err()
+    let dst: [u8; 32] = [0; 32]
+    assert draw(2, 4, b"BFC1\0\0\0\0\x01", mut dst) == -2
+    assert draw(2, 4, b"BFC1\0\0\0\0\x01\0\0\0\0\0\x80\x7f", mut dst) == -2
 }
 
 test "overlapping stroke runs use the union and reset coverage across empty rows" {

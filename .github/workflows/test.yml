@@ -60,5 +60,4 @@ jobs:
           uv pip install "manim-bloodflow[host] @ file://$wheel" pytest
           uv pip check
           .venv/bin/python -m pytest -q
-          .venv/bin/bloodflow play --at 3 --cols 60
-          .venv/bin/bloodflow play examples/knot.py Trefoil --last
+          .venv/bin/python examples/preview.py

@@ -1,4 +1,4 @@
-"""Build both native entry points for the wheel, never for a source archive."""
+"""Build the native renderer for the wheel, never for a source archive."""
 
 import os
 import platform
@@ -35,27 +35,20 @@ class BloodBuild(BuildHookInterface):
         elif tag not in ("linux_x86_64", "linux_aarch64"):
             raise RuntimeError(f"No Bloodflow build for {tag}")
         build_data.update(tag=f"py3-none-{tag}", pure_python=False)
-        suffix = ".dylib" if sys.platform == "darwin" else ".so"
-        # Never ship a local CPU-tuned build. Editable installs load both
-        # artifacts directly from src; ordinary wheels use a clean staging area.
+        name = "libbloodflow" + (".dylib" if sys.platform == "darwin" else ".so")
+        # Never ship a local CPU-tuned library or reuse an editable build.
         self.stage = TemporaryDirectory()
-        for name, args in [
-            ("libbloodflow" + suffix, ["bloodflow", "--emit", "cdylib"]),
-            ("bloodflow-terminal", []),
-        ]:
-            artifact = Path(self.stage.name) / name
-            subprocess.run(
-                [compiler, "build", *args, "-o", artifact],
-                cwd=source,
-                env={**os.environ, "BLOOD_CPU": "generic"},
-                check=True,
-            )
-            if version == "editable":
-                shutil.move(
-                    artifact, Path(self.root) / "src" / "manim_bloodflow" / name
-                )
-            else:
-                build_data["force_include"][str(artifact)] = f"manim_bloodflow/{name}"
+        artifact = Path(self.stage.name) / name
+        subprocess.run(
+            [compiler, "build", "bloodflow", "--emit", "cdylib", "-o", artifact],
+            cwd=source,
+            env={**os.environ, "BLOOD_CPU": "generic"},
+            check=True,
+        )
+        if version == "editable":
+            shutil.move(artifact, Path(self.root) / "src" / "manim_bloodflow" / name)
+        else:
+            build_data["force_include"][str(artifact)] = f"manim_bloodflow/{name}"
 
     def finalize(self, version, build_data, artifact_path):
         self.stage.cleanup()

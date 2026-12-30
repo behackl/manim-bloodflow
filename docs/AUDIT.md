@@ -1,3 +1,9 @@
+# Renderer-only build · preview 7
+
+With Blood 0.0.25, default and shared coverage each matched the preview 6 audit on 799 frames (233 cases), including fresh and two-worker draws. The 26 default and 13 shared 1080p benchmark frame digests also matched at one and eight workers. No controls or thresholds changed.
+
+On Linux x86-64, both Blood 0.0.25 and 0.0.26 passed 13 native checks and 57 installed-wheel tests (one wire-only skip). These include a real Manim CLI render of `examples/spirograph.py`: the timeline identifies `BloodRenderer` and the decoded 320×180 movie contains 34 frames at 4 fps. The four stills from `examples/preview.py` were byte-identical to preview 6 on both builds.
+
 # Extraction check · preview 6
 
 The standalone generic-CPU build was compared against saved preview 5 draws on the same host revision and test inputs. Both default and `shared_edges=True` reproduced **all 799 native frames each** (233 cases) byte-for-byte, also across cached, fresh and two-worker rendering. This compares Bloodflow with itself, not with Cairo. The remaining Cairo disagreements below still apply. The 1080p benchmark frame digests also matched preview 5 in all 26 default and 13 shared cases, at one and eight workers.

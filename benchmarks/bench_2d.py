@@ -24,8 +24,8 @@ from manim import (
 from manim.renderer.cairo import CairoRenderer
 from manim.renderer.frame import FrameBuilder
 
+from examples.spirograph import arm
 from manim_bloodflow import Blood
-from manim_bloodflow.demo import arm
 
 
 def cases(extended=False):
