@@ -1,0 +1,96 @@
+name: Build and test a wheel
+on:
+  workflow_call:
+    inputs:
+      os:
+        type: string
+        required: true
+      version:
+        type: string
+        default: latest
+      sha256:
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      BLOOD_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "1"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install build prerequisites
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            brew install pkg-config cairo pango
+          elif [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update
+            sudo apt-get install -y clang pkg-config libcairo2-dev libpango1.0-dev
+          fi
+          python -m pip install uv ruff
+      - name: Resolve latest Linux release and checksum
+        if: inputs.version == 'latest'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release=$(gh api repos/anomalyco/blood/releases/latest)
+          version=$(jq -er '.tag_name | ltrimstr("v")' <<< "$release")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          asset="blood-$version-linux-x86_64.tar.gz"
+          digest=$(jq -er --arg asset "$asset" '.assets[] | select(.name == $asset) | .digest' <<< "$release")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "LATEST_VERSION=$version" >> "$GITHUB_ENV"
+          echo "LATEST_SHA256=${digest#sha256:}" >> "$GITHUB_ENV"
+      - name: Check and build from sdist
+        env:
+          VERSION: ${{ inputs.version }}
+          SHA256: ${{ inputs.sha256 }}
+        run: |
+          version=${LATEST_VERSION:-$VERSION}
+          sha256=${LATEST_SHA256:-$SHA256}
+          case "$RUNNER_OS" in
+            Linux)   target=linux-x86_64.tar.gz ;;
+            macOS)   target=macos-arm64.tar.gz ;;
+            Windows) target=windows-x86_64.zip ;;
+          esac
+          dir=$(mktemp -d)
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-$target" -o "$dir/archive"
+          python - "$dir/archive" "$sha256" <<'PY'
+          import hashlib, sys
+          with open(sys.argv[1], 'rb') as f:
+              if hashlib.file_digest(f, 'sha256').hexdigest() != sys.argv[2]:
+                  sys.exit('Blood compiler checksum mismatch')
+          PY
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -m zipfile -e "$dir/archive" "$dir"
+            export PATH="$dir/bin:$PATH"
+          else
+            tar xzf "$dir/archive" -C "$dir"
+            export PATH="$dir:$PATH"
+          fi
+          blood --version
+          ruff check
+          ruff format --check
+          (cd blood && blood check && blood lint && blood test --release)
+          uv build
+      - name: Test installation without compiler
+        run: |
+          uv venv --python 3.12
+          wheel=$(python -c 'from pathlib import Path; print(next(Path("dist").glob("*.whl")).resolve().as_uri())')
+          uv pip install "manim-bloodflow[host] @ $wheel" pytest
+          uv pip check
+          uv run --no-sync python -m pytest -q
+          uv run --no-sync python examples/preview.py

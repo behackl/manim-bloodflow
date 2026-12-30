@@ -1,71 +1,44 @@
 name: Installed wheel
-on: [pull_request, workflow_dispatch]
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      latest:
+        description: Test only the latest Blood release on Linux
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 6 * * 1'  # Mondays, UTC
+
 permissions:
   contents: read
+
 jobs:
-  wheel:
+  pinned:
+    if: github.event_name != 'schedule' && !inputs.latest
+    name: ${{ matrix.os }} · Blood ${{ matrix.version || 'recommended' }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
-            target: linux-x86_64
             version: 0.0.25
             sha256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
           - os: ubuntu-24.04
-            target: linux-x86_64
-            version: 0.0.26
-            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
-          - os: ubuntu-24.04
-            target: linux-x86_64
-            version: 0.0.28
             sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
           - os: macos-15
-            target: macos-arm64
-            version: 0.0.26
-            sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
-          - os: macos-15
-            target: macos-arm64
-            version: 0.0.28
             sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    env:
-      BLOOD_THREADS: "2"
-      OPENBLAS_NUM_THREADS: "1"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install build prerequisites
-        run: |
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            brew install pkg-config cairo pango
-          else
-            sudo apt-get update
-            sudo apt-get install -y clang pkg-config libcairo2-dev libpango1.0-dev
-          fi
-          python -m pip install uv ruff
-          version=${{ matrix.version }}
-          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-${{ matrix.target }}.tar.gz" -o "$RUNNER_TEMP/blood.tar.gz"
-          echo "${{ matrix.sha256 }}  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c -
-          mkdir "$RUNNER_TEMP/compiler"
-          tar xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/compiler"
-      - name: Check and build from sdist
-        run: |
-          export PATH="$RUNNER_TEMP/compiler:$PATH"
-          ruff check
-          ruff format --check
-          (cd blood && blood check && blood lint && blood test --release)
-          uv build
-      - name: Test installation without compiler
-        run: |
-          uv venv --python 3.12
-          wheel=$(realpath dist/*-py3-none-*.whl)
-          uv pip install "manim-bloodflow[host] @ file://$wheel" pytest
-          uv pip check
-          .venv/bin/python -m pytest -q
-          .venv/bin/python examples/preview.py
+          - os: windows-2025
+            sha256: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+    uses: ./.github/workflows/wheel.yml
+    with:
+      os: ${{ matrix.os }}
+      version: ${{ matrix.version || '0.0.28' }}
+      sha256: ${{ matrix.sha256 }}
+
+  latest:
+    if: github.event_name == 'schedule' || inputs.latest
+    name: Latest Blood release
+    uses: ./.github/workflows/wheel.yml
+    with:
+      os: ubuntu-24.04

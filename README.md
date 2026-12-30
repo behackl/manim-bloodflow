@@ -12,13 +12,16 @@ The experiment is to see how far a software renderer can go on an ordinary multi
 
 ## Render your first scene
 
-Start in a fresh checkout. You'll need [uv](https://docs.astral.sh/uv/), Manim's [system dependencies](https://docs.manim.community/en/stable/installation.html) and the [Blood 0.0.28 compiler](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Extract the archive and add its directory to `PATH`, keeping `share/` and `std-store/` next to `blood`. The build also accepts 0.0.25 and 0.0.26.
+Start in a fresh checkout. You'll need [uv](https://docs.astral.sh/uv/), Manim's [system dependencies](https://docs.manim.community/en/stable/installation.html) and **Blood 0.0.25 or newer**. We recommend [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Blood is still in pre-alpha: newer compilers are welcome but may introduce breaking changes. Installing a wheel doesn't require a compiler.
+
+On Linux and macOS, extract the compiler archive and add its directory to `PATH`, keeping `share/` and `std-store/` next to `blood`.
 
 - **Linux x86-64:** use Clang 16 or newer. On Ubuntu 24.04, install `clang pkg-config libcairo2-dev libpango1.0-dev`. If Blood warns about your Clang version, use `BLOOD_CC` to select another compiler; we tested with Clang 22.1.8.
 - **Apple Silicon:** use macOS 15 or newer, `xcode-select --install`, and `brew install pkg-config cairo pango`. Use native arm64 Python and Blood, not Rosetta.
-- Linux ARM64 is unverified. Windows isn't supported.
+- **Windows x86-64 (experimental):** follow [Blood's Windows prerequisites](https://github.com/anomalyco/blood/blob/v0.0.28/docs/windows-bootstrap.md#what-you-need) for LLVM, Visual Studio Build Tools and the Windows SDK. Extract the Windows zip and add its `bin` directory to `PATH`, keeping `share/` alongside `bin/`.
+- Linux ARM64 is unverified.
 
-From the repository root:
+From the repository root (in PowerShell, activate with `.venv\Scripts\Activate.ps1` instead of `source`):
 
 ```sh
 blood --version
@@ -98,6 +101,8 @@ The names are the same in `Blood(...)` and `manim.cfg`.
 On the [paired frame audit](docs/AUDIT.md), the default renderer differed from Cairo beyond Manim's strict tolerance in 205 of 233 cases. That count includes small coverage differences and scenes with different depth ordering. It isn't a count of crashes, nor a claim of visual equivalence. The [rendering notes](docs/RENDERING.md) explain the algorithms and trade-offs. Bloodflow uses private Manim helpers for projection, paints, lighting and reuse; changes upstream can break the adapter.
 
 ## Development
+
+[CI](https://github.com/behackl/manim-bloodflow/actions/workflows/test.yml) tests the minimum Blood version on Linux and the recommended version on Linux, Apple Silicon and Windows x86-64. A separate Linux run each Monday tries the latest release. To run that check manually, select **Run workflow** and enable **Test only the latest Blood release on Linux**.
 
 ```sh
 (cd blood && blood check && blood lint && blood test --release)

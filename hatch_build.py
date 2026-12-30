@@ -2,6 +2,7 @@
 
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -11,31 +12,37 @@ from tempfile import TemporaryDirectory
 
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
-SUPPORTED_BLOOD = ("0.0.25", "0.0.26", "0.0.28")
+MINIMUM_BLOOD = (0, 0, 25)
 
 
 class BloodBuild(BuildHookInterface):
     def initialize(self, version, build_data):
         compiler = shutil.which("blood")
-        required = " or ".join(SUPPORTED_BLOOD)
+        required = ".".join(map(str, MINIMUM_BLOOD))
         if not compiler:
-            raise RuntimeError(f"Blood not found on PATH. Install Blood {required}.")
+            raise RuntimeError(
+                f"Blood not found on PATH. Install Blood {required} or newer."
+            )
         source = Path(self.root) / "blood"
         banner = subprocess.check_output(
             [compiler, "--version"], cwd=source, text=True
         ).strip()
-        fields = banner.split()
-        if len(fields) < 2 or fields[0] != "blood" or fields[1] not in SUPPORTED_BLOOD:
+        match = re.match(r"blood (\d+)\.(\d+)\.(\d+)(?:\s|$)", banner)
+        if not match or tuple(map(int, match.groups())) < MINIMUM_BLOOD:
             raise RuntimeError(
-                f"Bloodflow requires Blood {required}; {compiler} reported {banner!r}."
+                f"Bloodflow requires Blood {required} or newer; {compiler} reported {banner!r}."
             )
         tag = sysconfig.get_platform().replace("-", "_").replace(".", "_")
         if sys.platform == "darwin" and platform.machine() == "arm64":
             tag = f"macosx_{platform.mac_ver()[0].split('.')[0]}_0_arm64"
-        elif tag not in ("linux_x86_64", "linux_aarch64"):
+            name = "libbloodflow.dylib"
+        elif tag == "win_amd64":
+            name = "libbloodflow.dll"
+        elif tag in ("linux_x86_64", "linux_aarch64"):
+            name = "libbloodflow.so"
+        else:
             raise RuntimeError(f"No Bloodflow build for {tag}")
         build_data.update(tag=f"py3-none-{tag}", pure_python=False)
-        name = "libbloodflow" + (".dylib" if sys.platform == "darwin" else ".so")
         # Never ship a local CPU-tuned library or reuse an editable build.
         self.stage = TemporaryDirectory()
         artifact = Path(self.stage.name) / name
