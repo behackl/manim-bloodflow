@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
-SUPPORTED_BLOOD = ("0.0.25", "0.0.26")
+SUPPORTED_BLOOD = ("0.0.25", "0.0.26", "0.0.28")
 
 
 class BloodBuild(BuildHookInterface):

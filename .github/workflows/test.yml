@@ -16,10 +16,18 @@ jobs:
             target: linux-x86_64
             version: 0.0.26
             sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+          - os: ubuntu-24.04
+            target: linux-x86_64
+            version: 0.0.28
+            sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
           - os: macos-15
             target: macos-arm64
             version: 0.0.26
             sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
+          - os: macos-15
+            target: macos-arm64
+            version: 0.0.28
+            sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
@@ -38,7 +46,7 @@ jobs:
             brew install pkg-config cairo pango
           else
             sudo apt-get update
-            sudo apt-get install -y pkg-config libcairo2-dev libpango1.0-dev
+            sudo apt-get install -y clang pkg-config libcairo2-dev libpango1.0-dev
           fi
           python -m pip install uv ruff
           version=${{ matrix.version }}

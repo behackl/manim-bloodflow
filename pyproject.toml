@@ -4,13 +4,16 @@ build-backend = "hatchling.build"
 
 [project]
 name = "manim-bloodflow"
-version = "0.1.0.dev7"
+version = "0.1.0.dev8"
 description = "Experimental CPU renderer for Manim snapshots"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-license-files = ["LICENSE", "licenses/*"]
+license-files = ["LICENSE", "licenses/LICENSE*", "licenses/blood/*"]
 dependencies = ["numpy>=2.1", "pillow>=11"]
+
+[project.entry-points."manim.renderers"]
+bloodflow = "manim_bloodflow:Blood.from_config"
 
 # Manim 0.22.1 on PyPI predates snapshots. Let existing upstream users keep
 # their installation, and provide a known-compatible host for new environments.

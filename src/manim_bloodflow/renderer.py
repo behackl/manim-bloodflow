@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 
 import numpy as np
@@ -40,17 +41,45 @@ class Blood:
     name = "bloodflow"
     capabilities = RendererCapabilities()
 
+    @classmethod
+    def from_config(cls, options: Mapping[str, str]) -> Blood:
+        """Build a factory from Manim's string-valued renderer options."""
+        parsed = {}
+        for key, value in options.items():
+            if not isinstance(value, str):
+                raise TypeError(f"{key} must be a string")
+            if key in ("reinhard", "parallel", "shared_edges"):
+                value = value.lower()
+                if value not in ("true", "false"):
+                    raise ValueError(f"{key} must be true or false")
+                parsed[key] = value == "true"
+                continue
+            if key in ("bloom", "threshold"):
+                convert = float
+            elif key in ("levels", "samples"):
+                convert = int
+            else:
+                raise ValueError(f"Unknown Bloodflow option: {key!r}")
+            try:
+                parsed[key] = convert(value)
+            except ValueError as exc:
+                raise ValueError(f"Invalid {key}: {value!r}") from exc
+        return cls(**parsed)
+
     def __post_init__(self):
-        if not all(math.isfinite(v) and v >= 0 for v in (self.bloom, self.threshold)):
-            raise ValueError("Bloom and threshold must be finite and nonnegative")
+        for key, value in (("bloom", self.bloom), ("threshold", self.threshold)):
+            if isinstance(value, bool) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{key} must be finite and nonnegative")
+        if not isinstance(self.reinhard, bool):
+            raise TypeError("reinhard must be a bool")
         if not isinstance(self.shared_edges, bool):
             raise TypeError("shared_edges must be a bool")
         if not isinstance(self.parallel, bool):
             raise TypeError("parallel must be a bool; set BLOOD_THREADS before startup")
-        if not isinstance(self.samples, int) or self.samples not in (1, 4):
-            raise ValueError("Expected 1 or 4 mesh samples")
-        if not isinstance(self.levels, int) or not 1 <= self.levels <= 12:
-            raise ValueError("Expected 1–12 bloom levels")
+        if type(self.samples) is not int or self.samples not in (1, 4):
+            raise ValueError("samples must be 1 or 4")
+        if type(self.levels) is not int or not 1 <= self.levels <= 12:
+            raise ValueError("levels must be an integer from 1 to 12")
 
     @property
     def cache_identity(self):
