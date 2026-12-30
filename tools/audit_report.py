@@ -3,6 +3,7 @@
 import argparse
 import json
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -29,8 +30,8 @@ def outside(a, b):
 
 
 def vector_metrics(a, b, high):
-    # Box-filtered RGBA sums at four times the width and height. Both
-    # versions use the same (pre-change) estimates, not a moving target.
+    # Box-filtered RGBA sums at four times the width and height. Supply a
+    # common baseline to keep these estimates fixed across reports.
     A = high["hi_blood"][:, :, :3].astype("i2")
     B = high["hi_cairo"][:, :, :3].astype("i2")
     disagreement = abs(A - B).max(2)
@@ -58,22 +59,34 @@ def vector_metrics(a, b, high):
     }
 
 
+def inventory(root):
+    return {
+        folder.relative_to(root): sorted(f.name for f in folder.glob("*.npz"))
+        for folder in sorted(root.glob("*/*"))
+        if folder.is_dir()
+    }
+
+
 def inspect(task):
-    folder, baseline, controls = task
+    folder, files, baseline, controls = task
     name = Path(folder.parent.name) / folder.name
     frames = []
     with np.load(controls / name.with_suffix(".npz")) as archive:
         refs = archive["frame_data"]
     if refs.ndim == 3:
         refs = refs[None]
+    if not files or files != [f"{i:04d}.npz" for i in range(len(refs))]:
+        raise ValueError(f"{name}: expected {len(refs)} consecutive control frames")
     prev = None
-    files = sorted(folder.glob("[0-9][0-9][0-9][0-9].npz"))
-    for i, (ref, f) in enumerate(zip(refs, files, strict=True)):
-        assert int(f.stem) == i
-        with np.load(f) as d, np.load(baseline / name / f.name) as high:
+    for i, (ref, file) in enumerate(zip(refs, files, strict=True)):
+        with (
+            np.load(folder / file) as d,
+            np.load(baseline / name / file) if baseline else nullcontext(d) as high,
+        ):
             pixels = d["blood"].astype("i2")
             cairo = d["cairo"].astype("i2")
-            assert np.array_equal(cairo, high["cairo"]), f
+            if baseline and not np.array_equal(cairo, high["cairo"]):
+                raise ValueError(f"{name / file}: live Cairo differs from baseline")
             err = abs(pixels - ref)
             types = str(d["kinds"])
             a = pixels[:, :, :3]
@@ -93,7 +106,6 @@ def inspect(task):
                 "width": a.shape[1],
                 "height": a.shape[0],
                 "stored": int(np.count_nonzero(ref != cairo)),
-                "changed": int((pixels != high["blood"]).any(2).sum()),
                 "cold": int(d["cold_diff"]),
                 "threaded": int(d["parallel_diff"]),
                 "fail": bool(np.mean(err > 1) >= 1e-5),
@@ -113,6 +125,8 @@ def inspect(task):
                 "added": int(added.sum()),
                 "support_blob": largest(lost | added),
             }
+            if baseline:
+                out["changed"] = int((pixels != high["blood"]).any(2).sum())
             if prev is not None:
                 delta = abs(e - prev).max(2)
                 out.update(
@@ -134,14 +148,30 @@ def main():
     parser.add_argument("capture", type=Path)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument(
+        "--partial", action="store_true", help="Allow a subset of complete cases"
+    )
+    parser.add_argument(
         "--controls", type=Path, default=Path("tests/test_graphical_units/control_data")
     )
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
-    folders = sorted(p for p in args.capture.glob("*/*") if p.is_dir())
-    if not folders:
+    cases = inventory(args.capture)
+    total = sum(map(len, cases.values()))
+    scope = "partial" if args.partial else "capture"
+    print(f"{scope}: {len(cases)} cases, {total} frames")
+    if not total:
         parser.error("No captures")
-    tasks = [(p, args.baseline or args.capture, args.controls) for p in folders]
+    if args.baseline:
+        previous = inventory(args.baseline)
+        for name in sorted(cases.keys() | previous.keys()):
+            if cases.get(name) != previous.get(name):
+                parser.error(f"{name}: case or frame set differs from baseline")
+    if not args.partial and (len(cases), total) != (233, 799):
+        parser.error("Expected 233 cases and 799 frames; use --partial for a subset")
+    tasks = [
+        (args.capture / name, files, args.baseline, args.controls)
+        for name, files in cases.items()
+    ]
     with ProcessPoolExecutor(args.workers) as pool:
         stats = dict(pool.map(inspect, tasks))
     args.capture.with_name(args.capture.name + ".json").write_text(json.dumps(stats))
@@ -159,6 +189,8 @@ def main():
         "lost",
         "added",
     ):
+        if field == "changed" and not args.baseline:
+            continue
         vals = [[r.get(field, 0) for r in v] for v in stats.values()]
         print(
             field,

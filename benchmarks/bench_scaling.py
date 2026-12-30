@@ -41,7 +41,7 @@ def measure(args, scene, frames, options, cairo=False):
     )
     elapsed = []
     busy = []
-    digest = hashlib.sha256()
+    digest = None if cairo else hashlib.sha256()
     try:
         for i, objects in enumerate(frames):
             nodes, cfg = builder.build(scene.camera, objects, scene.ambient_light)
@@ -52,7 +52,7 @@ def measure(args, scene, frames, options, cairo=False):
             if i >= 2:
                 elapsed.append(dt * 1000)
                 busy.append((time.process_time() - cpu) / dt)
-            if not cairo:
+            if digest is not None:
                 digest.update(frame.pixels().tobytes())
             del frame
     finally:
@@ -60,7 +60,7 @@ def measure(args, scene, frames, options, cairo=False):
     return {
         "ms": statistics.median(elapsed),
         "cpu": statistics.median(busy),
-        "frames": digest.hexdigest(),
+        "frames": digest.hexdigest() if digest is not None else None,
     }
 
 

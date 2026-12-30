@@ -104,7 +104,8 @@ def pytest_configure(config):
             if self._file_path.parent.name == "opengl":
                 return
             cairo, paired = last
-            assert np.array_equal(frame, cairo), "The comparison is not the latest draw"
+            if not np.array_equal(frame, cairo):
+                raise ValueError("The comparison is not the latest draw")
             folder = root / self._file_path.parent.name / self._file_path.stem
             folder.mkdir(parents=True, exist_ok=True)
             with (folder / f"{i:04d}.npz").open("xb") as f:

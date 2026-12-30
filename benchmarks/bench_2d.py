@@ -107,7 +107,7 @@ def compare(w, h, extended=False):
             cairo, blood = [statistics.median(t[2:]) for t in timings]
             diff = np.abs(np.subtract(images[0], images[1], dtype=np.int16))
             print(
-                f"{w}×{h} {name:12} Cairo {cairo:6.2f} ms  Blood {blood:6.2f} ms  RGB MAE {diff[:, :, :3].mean():.3f}/255",
+                f"{w}×{h} {name:12} Cairo {cairo:6.2f} ms  Blood {blood:6.2f} ms  last-frame RGB MAE {diff[:, :, :3].mean():.3f}/255",
                 flush=True,
             )
         finally:
