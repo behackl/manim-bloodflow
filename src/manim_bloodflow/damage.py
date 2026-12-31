@@ -22,15 +22,15 @@ def _stroke_extent(stroke):
     return stroke.width
 
 
-def _bounds(node, cam, scale, offset):
+def _bounds(node, batch):
     """The projected cubic hull plus the widest stroke extent and AA fringe."""
     path = node.payload
-    points = display_points(cam, node, path.points)
+    points = display_points(batch.config.camera, node, path.points)
     if not len(points):
         return (0, 0, 0, 0)
     # Match packet precision before computing bounds. Control points, not
     # just anchors, are needed for overshooting Bézier segments.
-    xy = np.asarray(points[:, :2] * scale + offset, dtype=np.float32)
+    xy = np.asarray(points[:, :2] * batch.scale + batch.offset, dtype=np.float32)
     radius = (
         max(
             (
@@ -41,7 +41,7 @@ def _bounds(node, cam, scale, offset):
             default=0,
         )
         * STROKE_WIDTH_UNIT
-        * scale[0]
+        * batch.scale[0]
         * 0.5
     )
     pad = 2 + float(np.float32(max(radius, 0)))
@@ -70,7 +70,6 @@ class _Layer:
         )
 
     def render(self, nodes, batch, bg):
-        config, scale, offset = batch.config, batch.scale, batch.offset
         h, w = self.pixels.shape[:2]
         regions = []
         parts = self.parts.copy()
@@ -81,7 +80,7 @@ class _Layer:
             parts[i] = batch.command(nodes[i])
             if not parts[i]:
                 continue
-            x, y, r, b = _bounds(nodes[i], config.camera, scale, offset)
+            x, y, r, b = _bounds(nodes[i], batch)
             x, y, r, b = max(0, x), max(0, y), min(w, r), min(h, b)
             if x >= r or y >= b:
                 continue
@@ -116,7 +115,7 @@ class _Layer:
         return native.patch(self.pixels, bg, *patches[0], more=patches[1:])
 
 
-def _plan_layer(nodes, keys, config, bg, previous, scale, offset):
+def _plan_layer(nodes, keys, batch, bg, previous):
     # For a moving suffix PrefixMemo is cheaper. Only build a clean plate
     # when a few movers precede enough cached paths to pay for a replay.
     if len(keys) < 16 or not previous:
@@ -136,9 +135,10 @@ def _plan_layer(nodes, keys, config, bg, previous, scale, offset):
         slots[i] = None
     parts = [previous[k] if k is not None else b"" for k in slots]
     bounds = [
-        _bounds(n, config.camera, scale, offset) if k is not None else None
+        _bounds(n, batch) if k is not None else None
         for n, k in zip(nodes, slots, strict=True)
     ]
+    config = batch.config
     pixels = native.draw(
         config.pixel_width, config.pixel_height, b"BFC1" + bg + b"".join(parts)
     )

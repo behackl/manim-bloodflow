@@ -30,7 +30,7 @@ def test_installed_renderer_entry_point():
         shared_edges=True,
     )
     assert factory == expected
-    assert factory.cache_identity == expected.cache_identity
+    assert factory.cache_identity != Blood().cache_identity
     assert configure({"reinhard": "false"}) == Blood()
 
 

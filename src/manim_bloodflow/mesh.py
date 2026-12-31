@@ -23,7 +23,7 @@ from manim.renderer.snapshot import (
     RSolidColor,
 )
 
-from .encoding import _Batch, _check_stroke
+from .encoding import _Batch
 
 
 def _convex_fill(points, tolerance):
@@ -105,6 +105,17 @@ def _depth_headers(node, config):
             len(points) // 4,
             width,
             *_linear_rgb(tuple(rgb.tolist())),
+        )
+
+
+def _check_stroke(stroke):
+    # The independent 3D capsule pass still resolves AUTO to round.
+    if stroke.joint.name not in ("ROUND", "AUTO") or stroke.cap.name not in (
+        "ROUND",
+        "AUTO",
+    ):
+        raise CapabilityError(
+            "Depth-tested paths support round and automatic strokes only"
         )
 
 

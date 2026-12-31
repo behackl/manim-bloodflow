@@ -232,17 +232,6 @@ def _stroke_style(stroke):
     return _CAPS[stroke.cap.name], _JOINS[stroke.joint.name]
 
 
-def _check_stroke(stroke):
-    # The independent 3D capsule pass still resolves AUTO to round.
-    if stroke.joint.name not in ("ROUND", "AUTO") or stroke.cap.name not in (
-        "ROUND",
-        "AUTO",
-    ):
-        raise CapabilityError(
-            "Depth-tested paths support round and automatic strokes only"
-        )
-
-
 def _path(dest, node, batch):
     config, scale, offset = batch.config, batch.scale, batch.offset
     path = node.payload

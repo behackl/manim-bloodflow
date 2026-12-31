@@ -161,19 +161,16 @@ class BloodRenderer:
         commands = {}
         resources = {}
         batch = _Batch(config, self._resources, resources, pictures)
-        scale, offset = batch.scale, batch.offset
 
         layer = self._layer if self._view_key == view else None
         if layer is not None and not layer.matches(keys):
             layer = None
         if layer is None and not start and not self.options.shared_edges:
-            layer = _plan_layer(nodes, keys, config, bg, previous, scale, offset)
+            layer = _plan_layer(nodes, keys, batch, bg, previous)
         if layer is not None:
             pixels = layer.render(nodes, batch, bg)
             if pixels is not None:
-                self._saved = None
-                memo.clear()
-                self._commands = {}
+                self._clear_flat()
                 self._view_key = view
                 self._resources.clear()
                 self._layer = layer

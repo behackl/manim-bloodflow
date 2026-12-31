@@ -1,6 +1,7 @@
 """Exercise Manim's snapshot boundary and the actual native library."""
 
 import unittest
+from contextlib import closing
 from dataclasses import replace
 from unittest.mock import patch
 
@@ -55,6 +56,11 @@ def triangle(z, color=WHITE, material=None):
     )
 
 
+def fresh_pixels(nodes, config, options=None):
+    with closing((options or Blood()).create()) as renderer:
+        return renderer.render(nodes, config).pixels()
+
+
 class SnapshotTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(
@@ -77,16 +83,14 @@ class SnapshotTest(unittest.TestCase):
         self.scene = ThreeDScene(renderer=Blood())
         self.builder = FrameBuilder(161, 91)
 
+    def renderer(self, options=None):
+        return self.enterContext(closing((options or Blood()).create()))
+
     def image(self, *objects, options=None):
-        options = options or Blood()
         nodes, config = self.builder.build(
             self.scene.camera, [self.scene.light, *objects]
         )
-        renderer = options.create()
-        try:
-            return renderer.render(nodes, config).pixels()
-        finally:
-            renderer.close()
+        return fresh_pixels(nodes, config, options)
 
     def test_camera_views_share_copies_not_pixels_across_frames(self):
         main = MultiCamera()
@@ -100,8 +104,7 @@ class SnapshotTest(unittest.TestCase):
         a = Dot([-3, -2, 0], color="#FF0000", radius=0.5)
         b = Dot([3, -2, 0], color="#00FF00", radius=0.5)
         objects = [a, b, view, copy, other]
-        renderer = Blood(parallel=True).create()
-        self.addCleanup(renderer.close)
+        renderer = self.renderer(Blood(parallel=True))
         for i in range(5):
             left.frame.move_to(a if i % 2 else b)
             right.frame.move_to(b if i % 2 else a)
@@ -115,9 +118,7 @@ class SnapshotTest(unittest.TestCase):
                 else [[0, 255], [0, 255], [255, 0]]
             )
             assert frame[22, [35, 80, 126], :2].tolist() == expected
-            fresh = Blood().create()
-            self.addCleanup(fresh.close)
-            np.testing.assert_array_equal(frame, fresh.render(nodes, cfg).pixels())
+            np.testing.assert_array_equal(frame, fresh_pixels(nodes, cfg))
             frame[:] = 0
         targets = list(renderer._views.values())
         assert len(targets) == 2
@@ -133,8 +134,7 @@ class SnapshotTest(unittest.TestCase):
         source = Camera(background_color="#FF0000", background_opacity=0.5)
         display = ImageMobjectFromCamera(source)
         camera.add_image_mobject_from_camera(display)
-        renderer = Blood().create()
-        self.addCleanup(renderer.close)
+        renderer = self.renderer()
         nodes, cfg = self.builder.build(camera, [display])
         pixel = renderer.render(nodes, cfg).pixels()[45, 80]
         np.testing.assert_allclose(pixel, [128, 0, 127, 255], atol=1)
@@ -154,10 +154,8 @@ class SnapshotTest(unittest.TestCase):
         white = Square(
             fill_color=WHITE, fill_opacity=1, stroke_width=0, side_length=0.16
         )
-        serial = Blood().create()
-        parallel = Blood(parallel=True).create()
-        self.addCleanup(serial.close)
-        self.addCleanup(parallel.close)
+        serial = self.renderer()
+        parallel = self.renderer(Blood(parallel=True))
         for row in (32, 64, 90, 0, 45):
             target = [0.0, (45 - row) * main.frame_height / 91, 0.0]
             dots.shift(np.array(target) - dots.points[0])
@@ -186,8 +184,7 @@ class SnapshotTest(unittest.TestCase):
                 native.draw(10, 11, packet[:-1], parallel=parallel)
 
     def test_mesh_placement_is_not_baked_into_cached_geometry(self):
-        renderer = Blood().create()
-        self.addCleanup(renderer.close)
+        renderer = self.renderer()
         mesh = triangle(0)
         for x in (-3, 3, -3):
             mesh.move_to([x, 0, 0])
@@ -275,7 +272,7 @@ class SnapshotTest(unittest.TestCase):
         path.set_points_as_corners([[-2, 0, 0], [0, 0, 0], [-2, 1, 0]])
         assert self.image(path)[49, 96, 0] == 255
         nodes, cfg = self.builder.build(self.scene.camera, [path])
-        assert damage._bounds(nodes[0], cfg.camera, *encoding._view(cfg))[2] > 96
+        assert damage._bounds(nodes[0], encoding._Batch(cfg, {}, {}, {}))[2] > 96
         path.set_points_as_corners([[-2, 0, 0], [0, 0, 0], [-2, 0.1, 0]])
         clipped = self.image(path)
         path.joint_type = LineJointType.BEVEL
@@ -330,8 +327,7 @@ class SnapshotTest(unittest.TestCase):
         ).shift([-1, 0, 0])
         right = left.copy().shift([2, 0, 0]).set_fill("#0000FF")
         opts = Blood(shared_edges=True)
-        renderer = opts.create()
-        self.addCleanup(renderer.close)
+        renderer = self.renderer(opts)
 
         def center(*objects):
             nodes, cfg = self.builder.build(self.scene.camera, list(objects))
@@ -478,17 +474,14 @@ class SnapshotTest(unittest.TestCase):
     def test_depth_stroke_tracks_camera_and_pixel_scale(self):
         path = Line([-2, 0, 1], [2, 0, 1], stroke_width=40).set_sort_by_depth(True)
         nodes, cfg = self.builder.build(self.scene.camera, [path, triangle(0)])
-        renderer = Blood().create()
-        self.addCleanup(renderer.close)
+        renderer = self.renderer()
         renderer.render(nodes, cfg)
         moved = replace(cfg.camera, center=np.array([0.0, 1.0, 0.0]))
         for camera in (moved, replace(moved, frame_width=moved.frame_width / 2)):
             view = replace(cfg, camera=camera)
-            fresh = Blood().create()
-            self.addCleanup(fresh.close)
             np.testing.assert_array_equal(
                 renderer.render(nodes, view).pixels(),
-                fresh.render(nodes, view).pixels(),
+                fresh_pixels(nodes, view),
             )
 
     def test_depth_path_limits_and_fixed_overlay(self):
@@ -522,8 +515,7 @@ class SnapshotTest(unittest.TestCase):
         nodes, cfg = self.builder.build(main, [view])
         inset = cfg.camera_views[0]
         inset = replace(inset, nodes=self.builder.nodes(scene.camera, objects))
-        renderer = opt.create()
-        self.addCleanup(renderer.close)
+        renderer = self.renderer(opt)
         frame = renderer.render(nodes, replace(cfg, camera_views=(inset,))).pixels()
         assert frame[45, 80, :3].any()
 
@@ -706,8 +698,7 @@ class SnapshotTest(unittest.TestCase):
     def test_translucent_vertex_alpha_perspective_and_reuse(self):
         obj = triangle(0)
         obj.points = np.array([[-3.0, -2.0, 0], [3.0, -2.0, 0], [0.0, 1.0, 10.0]])
-        renderer = Blood().create()
-        self.addCleanup(renderer.close)
+        renderer = self.renderer()
         self.scene.camera.background_opacity = 0
         for alpha, expected in [
             ([1, 1, 1], 255),
@@ -826,8 +817,7 @@ class SnapshotTest(unittest.TestCase):
 
     def test_transparent_vector_frames_are_straight_even_after_reuse(self):
         camera = Scene(renderer=Blood()).camera
-        renderer = Blood().create()
-        self.addCleanup(renderer.close)
+        renderer = self.renderer()
         square = Square(
             side_length=4, stroke_width=0, fill_color="#FF0000", fill_opacity=0.5
         )
@@ -838,9 +828,7 @@ class SnapshotTest(unittest.TestCase):
             cfg = replace(cfg, background_opacity=0)
             pixels = renderer.render(nodes, cfg).pixels()
             assert pixels[45, 80].tolist() == [255, 0, 0, 128]
-            np.testing.assert_array_equal(
-                pixels, Blood().create().render(nodes, cfg).pixels()
-            )
+            np.testing.assert_array_equal(pixels, fresh_pixels(nodes, cfg))
 
     def test_many_layers_and_occluded_bloom(self):
         self.scene.camera.background_opacity = 0
@@ -941,8 +929,7 @@ class SnapshotTest(unittest.TestCase):
             for x in range(-4, 5)
         ]
         camera = Scene(renderer=Blood()).camera
-        renderer = Blood(parallel=True).create()
-        self.addCleanup(renderer.close)
+        renderer = self.renderer(Blood(parallel=True))
         with patch.object(native, "_render", wraps=native._render) as draw:
             for _ in range(4):
                 objects[-1].shift([0.1, 0, 0])
@@ -951,13 +938,7 @@ class SnapshotTest(unittest.TestCase):
                 for call in draw.call_args_list:
                     # One 64x64 RGBA grid plus headers and nine square paths.
                     assert len(call.args[2]) < 64 * 64 * 4 + 4096
-                ref = Blood().create()
-                try:
-                    np.testing.assert_array_equal(
-                        actual, ref.render(nodes, cfg).pixels()
-                    )
-                finally:
-                    ref.close()
+                np.testing.assert_array_equal(actual, fresh_pixels(nodes, cfg))
                 draw.reset_mock()
 
     def test_field_pixels_survive_fades_and_camera_motion_not_replacement(self):
@@ -965,8 +946,7 @@ class SnapshotTest(unittest.TestCase):
         field = ColorField(np.ones((2, 2, 4)), corners)
         square = Square(stroke_width=0)
         camera = Scene(renderer=Blood()).camera
-        renderer = Blood().create()
-        self.addCleanup(renderer.close)
+        renderer = self.renderer()
         with patch.object(
             encoding, "_field_pixels", wraps=encoding._field_pixels
         ) as convert:
@@ -986,8 +966,7 @@ class SnapshotTest(unittest.TestCase):
         square = Square(stroke_width=0).set_fill(field)
         circles = [Circle(radius=0.2).shift([x, 0, 0]) for x in np.linspace(-5, 5, 20)]
         camera = Scene(renderer=Blood()).camera
-        renderer = Blood().create()
-        self.addCleanup(renderer.close)
+        renderer = self.renderer()
         for objects in ([mover, square, *circles], [mover, *circles, square]):
             renderer.render(*self.builder.build(camera, objects))
             mover.shift([0.1, 0, 0])
@@ -995,29 +974,7 @@ class SnapshotTest(unittest.TestCase):
             with patch.object(encoding, "_path", wraps=encoding._path) as encode:
                 actual = renderer.render(nodes, cfg).pixels()
                 assert encode.call_count <= 2
-            ref = Blood().create()
-            self.addCleanup(ref.close)
-            np.testing.assert_array_equal(actual, ref.render(nodes, cfg).pixels())
-
-    def test_invalid_field_slot_or_opacity_is_a_bad_packet(self):
-        grid = native.GridPaint(
-            np.ones((1, 1, 4), dtype=np.uint8), np.array([[0, 0], [1, 0], [0, 1]]), 1
-        )
-        for slot, alpha in ((0, 1), (2, 1), (1, np.nan), (1, -0.5), (1, 1.1)):
-            path = bytearray()
-            native.append_path(
-                path,
-                np.empty((0, 2)),
-                [],
-                0,
-                0,
-                (0, 0, 0, 0),
-                [b"", native.FieldRef(slot, alpha), b""],
-            )
-            packet = b"BFC1" + bytes(4) + native.with_fields([path], {0: (1, grid)})
-            for parallel in (False, True):
-                with pytest.raises(ValueError, match="status -2"):
-                    native.draw(10, 11, packet, parallel=parallel)
+            np.testing.assert_array_equal(actual, fresh_pixels(nodes, cfg))
 
     def test_public_mesh_edges_are_straight_rgba(self):
         self.scene.camera.background_opacity = 0
@@ -1028,18 +985,13 @@ class SnapshotTest(unittest.TestCase):
             self.image(triangle(0), options=Blood(bloom=1))
 
     def test_prefix_reuse_invalidation_and_frame_ownership(self):
-        renderer = Blood().create()
-        self.addCleanup(renderer.close)
+        renderer = self.renderer()
         back = Square(side_length=3, stroke_width=0, fill_color=WHITE, fill_opacity=0.3)
         dot = Dot(radius=0.25, color=WHITE)
 
         def compare(nodes, cfg):
             cached = renderer.render(nodes, cfg).pixels()
-            fresh = Blood().create()
-            try:
-                np.testing.assert_array_equal(cached, fresh.render(nodes, cfg).pixels())
-            finally:
-                fresh.close()
+            np.testing.assert_array_equal(cached, fresh_pixels(nodes, cfg))
             return cached
 
         with patch.object(native, "over", wraps=native.over) as over:
@@ -1062,8 +1014,7 @@ class SnapshotTest(unittest.TestCase):
             compare([], cfg)
 
     def test_keyless_paths_and_mesh_transitions(self):
-        renderer = Blood().create()
-        self.addCleanup(renderer.close)
+        renderer = self.renderer()
         nodes, cfg = self.builder.build(self.scene.camera, [Circle(fill_opacity=1)])
         keyless = [nodes[0]._replace(key=None)]
         with patch.object(native, "over", wraps=native.over) as over:
@@ -1077,15 +1028,9 @@ class SnapshotTest(unittest.TestCase):
             renderer.render(nodes, cfg)
             assert over.call_count == 1
 
-    def test_bad_packet_returns_error(self):
-        for data in [b"", b"BFM3", b"BFC1" + bytes(6)]:
-            with pytest.raises(ValueError):
-                native.draw(10, 11, data)
-
     def test_patch_replays_overlapping_paths_in_order(self):
         scene = Scene(renderer=Blood())
-        renderer = Blood().create()
-        self.addCleanup(renderer.close)
+        renderer = self.renderer()
         objects = [
             Circle(
                 radius=0.8, fill_color=WHITE, fill_opacity=0.3, stroke_width=6
@@ -1111,13 +1056,7 @@ class SnapshotTest(unittest.TestCase):
                         for j, n in enumerate(nodes)
                     ]
                 actual = renderer.render(nodes, cfg).pixels()
-                fresh = Blood().create()
-                try:
-                    np.testing.assert_array_equal(
-                        actual, fresh.render(nodes, cfg).pixels()
-                    )
-                finally:
-                    fresh.close()
+                np.testing.assert_array_equal(actual, fresh_pixels(nodes, cfg))
                 actual[:] = 23
             assert redraw.call_count >= 5
 
@@ -1150,24 +1089,11 @@ class SnapshotTest(unittest.TestCase):
         points[4, 0] += 1e-10
         ring.set_points(points)
         nodes, cfg = self.builder.build(scene.camera, [ring])
-        renderer = Blood().create()
-        self.addCleanup(renderer.close)
-        actual = renderer.render(nodes, cfg).pixels()
-        baseline = Blood().create()
-        self.addCleanup(baseline.close)
         with patch.object(native, "draw", wraps=native.draw) as draw:
-            baseline.render(nodes, cfg)
+            actual = fresh_pixels(nodes, cfg)
             assert draw.call_args.args[2][8:12] == b"\xff" * 4
         with patch.object(encoding, "_flat_path", return_value=None):
-            fresh = Blood().create()
-            self.addCleanup(fresh.close)
-            np.testing.assert_array_equal(actual, fresh.render(nodes, cfg).pixels())
-
-    def test_invalid_patch_bounds(self):
-        with pytest.raises(ValueError):
-            native.patch(
-                np.zeros((11, 10, 4), dtype=np.uint8), bytes(4), (0, 0, 11, 11), b""
-            )
+            np.testing.assert_array_equal(actual, fresh_pixels(nodes, cfg))
 
     def test_parallel_mesh_band_tail_hdr_and_mixed_visibility(self):
         # Exercise the parallel bloom pyramid (first mip > 16K pixels),
@@ -1188,8 +1114,7 @@ class SnapshotTest(unittest.TestCase):
 
     def test_multi_region_replay_and_coalescing(self):
         scene = Scene(renderer=Blood())
-        renderer = Blood(parallel=True).create()
-        self.addCleanup(renderer.close)
+        renderer = self.renderer(Blood(parallel=True))
         markers = [Dot(color="#7E0055", radius=0.31), Dot(color="#3322DD", radius=0.4)]
         shapes = [
             Circle(radius=1.0, fill_opacity=0.3).shift([x, 0, 0])
@@ -1201,13 +1126,7 @@ class SnapshotTest(unittest.TestCase):
                 markers[1].move_to([-dist, 0, 0])
                 nodes, cfg = self.builder.build(scene.camera, [*markers, *shapes])
                 actual = renderer.render(nodes, cfg).pixels()
-                fresh = Blood().create()
-                try:
-                    np.testing.assert_array_equal(
-                        actual, fresh.render(nodes, cfg).pixels()
-                    )
-                finally:
-                    fresh.close()
+                np.testing.assert_array_equal(actual, fresh_pixels(nodes, cfg))
             assert [len(c.kwargs["more"]) for c in patch_bound.call_args_list] == [
                 1,
                 1,
@@ -1218,8 +1137,7 @@ class SnapshotTest(unittest.TestCase):
 
     def test_parallel_image_resource_invalidation_and_strokes(self):
         scene = Scene(renderer=Blood())
-        renderer = Blood(parallel=True).create()
-        self.addCleanup(renderer.close)
+        renderer = self.renderer(Blood(parallel=True))
         image = ImageMobject(
             np.random.default_rng(42).integers(0, 256, (17, 19, 4), dtype=np.uint8)
         ).set(width=8)
@@ -1231,15 +1149,10 @@ class SnapshotTest(unittest.TestCase):
             circle.shift([0, 0.04, 0])
             nodes, cfg = self.builder.build(scene.camera, [image, circle])
             actual = renderer.render(nodes, cfg).pixels()
-            fresh = Blood().create()
-            try:
-                np.testing.assert_array_equal(actual, fresh.render(nodes, cfg).pixels())
-            finally:
-                fresh.close()
+            np.testing.assert_array_equal(actual, fresh_pixels(nodes, cfg))
 
     def test_depth_rejection_and_mesh_resource_invalidation(self):
-        renderer = Blood(parallel=True).create()
-        self.addCleanup(renderer.close)
+        renderer = self.renderer(Blood(parallel=True))
         front = triangle(1, "#44CCFF").scale(3)
         back = triangle(-2, "#CC4455").scale(3)
         # Cover full interior tiles, then issue enough faces to trigger the
@@ -1256,12 +1169,39 @@ class SnapshotTest(unittest.TestCase):
                     key=None,
                 )
             actual = renderer.render([nodes[0]] * 25 + [nodes[1]], cfg).pixels()
-            fresh = Blood().create()
-            try:
-                np.testing.assert_array_equal(actual, fresh.render(nodes, cfg).pixels())
-            finally:
-                fresh.close()
+            np.testing.assert_array_equal(actual, fresh_pixels(nodes, cfg))
 
-    def test_parallel_bad_packet(self):
-        with pytest.raises(ValueError):
-            native.draw(10, 11, b"BFC1" + bytes(8), parallel=True)
+
+def test_bad_packet_returns_error():
+    for data in [b"", b"BFM3", b"BFC1" + bytes(6), b"BFC1" + bytes(8)]:
+        for parallel in (False, True):
+            with pytest.raises(ValueError, match="status -2"):
+                native.draw(10, 11, data, parallel=parallel)
+
+
+def test_invalid_patch_bounds():
+    with pytest.raises(ValueError):
+        native.patch(
+            np.zeros((11, 10, 4), dtype=np.uint8), bytes(4), (0, 0, 11, 11), b""
+        )
+
+
+def test_invalid_field_slot_or_opacity_is_a_bad_packet():
+    grid = native.GridPaint(
+        np.ones((1, 1, 4), dtype=np.uint8), np.array([[0, 0], [1, 0], [0, 1]]), 1
+    )
+    for slot, alpha in ((0, 1), (2, 1), (1, np.nan), (1, -0.5), (1, 1.1)):
+        path = bytearray()
+        native.append_path(
+            path,
+            np.empty((0, 2)),
+            [],
+            0,
+            0,
+            (0, 0, 0, 0),
+            [b"", native.FieldRef(slot, alpha), b""],
+        )
+        packet = b"BFC1" + bytes(4) + native.with_fields([path], {0: (1, grid)})
+        for parallel in (False, True):
+            with pytest.raises(ValueError, match="status -2"):
+                native.draw(10, 11, packet, parallel=parallel)
