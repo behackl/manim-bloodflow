@@ -137,27 +137,33 @@ priv fn scan(mut g: Grid, mut dst: [u8], edges: [Edge], width: f64, paint: Paint
 @derive(Copy)
 priv struct Run { start: u64, end: u64 }
 
-// Four sample centres at a time. Project onto the finite segment and keep
-// maximum coverage, not a sum: intersections and round caps only blend once.
-priv fn segment(mut mask: [f64], start: u64, end: u64, py: f64, a: Point, b: Point, reach: f64, width: f64) {
+// Squared distance to a finite segment, shared by round strokes and
+// mesh outlines. A projected polygon side may collapse to one point.
+@inline(always)
+priv fn distance2_4(x: simd<f64, 4>, y: f64, a: Point, b: Point) -> simd<f64, 4> {
     let dx = b.x - a.x
     let dy = b.y - a.y
     let len2 = dx * dx + dy * dy
+    let sx = x - lanes(a.x)
+    let sy = lanes(y - a.y)
+    if len2 == 0.0 { return sx * sx + sy * sy }
+    let t = std.simd.f64x4.clamp((sx * lanes(dx) + sy * lanes(dy)) / lanes(len2), 0.0, 1.0)
+    let rx = sx - t * lanes(dx)
+    let ry = sy - t * lanes(dy)
+    rx * rx + ry * ry
+}
+
+// Keep maximum coverage so intersections and round caps only blend once.
+priv fn segment(mut mask: [f64], start: u64, end: u64, py: f64, a: Point, b: Point, reach: f64, width: f64) {
     let x = start
-    let vx = std.simd.f64x4.splat(dx)
-    let vy = std.simd.f64x4.splat(dy)
-    let sy = std.simd.f64x4.splat(py - a.y)
     let limit = std.simd.f64x4.splat(width.min(1.0))
     let centers = std.simd.f64x4.from_array([0.5, 1.5, 2.5, 3.5])
     // Coverage is a maximum, so a last overlapping SIMD block is safe.
     // Most steep strokes cover just 5–9 samples in any row.
     if end - start >= 4 {
         loop {
-            let sx = std.simd.f64x4.splat(x.to_f64()) + centers - std.simd.f64x4.splat(a.x)
-            let t = std.simd.f64x4.clamp((sx * vx + sy * vy) / std.simd.f64x4.splat(len2), 0.0, 1.0)
-            let rx = sx - t * vx
-            let ry = sy - t * vy
-            let amount = std.simd.f64x4.splat(reach) - std.simd.f64x4.sqrt(rx * rx + ry * ry)
+            let d2 = distance2_4(lanes(x.to_f64()) + centers, py, a, b)
+            let amount = lanes(reach) - std.simd.f64x4.sqrt(d2)
             let old = std.simd.f64x4.load_slice(mask, x)
             std.simd.f64x4.store_slice(std.simd.f64x4.max(old, std.simd.f64x4.min(amount, limit)), mut mask, x)
             if x + 4 == end { return }

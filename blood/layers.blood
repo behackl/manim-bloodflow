@@ -69,11 +69,9 @@ priv fn texture_sample(mut sample: Vertex, texture: Texture) {
     sample.alpha *= rgba[3] / 255.0
 }
 
-priv fn outlined(bins: Bins, index: u64, x: f64, y: f64, sample: Radiance) -> Radiance {
-    let outline = bins.outlines[index - 1]
-    let d: f64 = 1e80
-    for e in bins.borders[outline.first..outline.end] { d = d.min(distance2(Point { x, y }, e.a, e.b)) }
-    let stroke = (outline.radius + 0.5 - d.sqrt()).clamp(0.0, 1.0) * outline.alpha
+@inline(always)
+priv fn outlined(sample: Radiance, outline: Outline, distance: f64) -> Radiance {
+    let stroke = (outline.radius + 0.5 - distance).clamp(0.0, 1.0) * outline.alpha
     Radiance {
         rgb: outline.color.scale(stroke).plus(sample.rgb.scale(1.0 - stroke)),
         coverage: sample.coverage + (1.0 - sample.coverage) * stroke,
@@ -97,9 +95,16 @@ priv fn shade_layer(scene: SceneData, hit: Winners, x: f64, y: f64) -> [Radiance
             for j in 0..4 {
                 let alpha = std.simd.f64x4.lane(opacity, j).clamp(0.0, 1.0)
                 samples[j] = Radiance { rgb: lane3(color, j).scale(alpha), coverage: alpha }
-                if t.material.outline != 0 {
-                    samples[j] = outlined(scene.bins, t.material.outline, x + j.to_f64(), y, samples[j])
+            }
+            if t.material.outline != 0 {
+                let outline = scene.bins.outlines[t.material.outline - 1]
+                let xs = lanes(x) + std.simd.f64x4.from_array([0.0, 1.0, 2.0, 3.0])
+                let d2 = lanes(1e80)
+                for e in scene.bins.borders[outline.first..outline.end] {
+                    d2 = std.simd.f64x4.min(d2, distance2_4(xs, y, e.a, e.b))
                 }
+                let distance = std.simd.f64x4.sqrt(d2)
+                for j in 0..4 { samples[j] = outlined(samples[j], outline, std.simd.f64x4.lane(distance, j)) }
             }
             return samples
         }
@@ -112,7 +117,13 @@ priv fn shade_layer(scene: SceneData, hit: Winners, x: f64, y: f64) -> [Radiance
         if mat.texture != 0 { texture_sample(mut sample, scene.bins.textures[mat.texture.to_u64() - 1]) }
         let alpha = sample.alpha.clamp(0.0, 1.0)
         samples[j] = Radiance { rgb: shade(scene.cam, scene.lights, mat, sample).scale(alpha), coverage: alpha }
-        if mat.outline != 0 { samples[j] = outlined(scene.bins, mat.outline, x + j.to_f64(), y, samples[j]) }
+        if mat.outline != 0 {
+            let outline = scene.bins.outlines[mat.outline - 1]
+            let pt = Point { x: x + j.to_f64(), y }
+            let d2: f64 = 1e80
+            for e in scene.bins.borders[outline.first..outline.end] { d2 = d2.min(distance2(pt, e.a, e.b)) }
+            samples[j] = outlined(samples[j], outline, d2.sqrt())
+        }
     }
     samples
 }
