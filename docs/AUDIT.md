@@ -1,5 +1,11 @@
 # Bloodflow frame audit
 
+## Geometry fixes · render revision 9
+
+With the same pinned Manim and Blood 0.0.28, one of 799 frames changed in each coverage mode relative to revision 8. In `threed/Cube`, six pixels changed by at most three channel levels. The high-resolution and multisample captures were unchanged, as were the Cairo disagreement counts below. Fresh and two-worker draws still matched the cached frames.
+
+The corpus alone would have missed three bugs. The snapshot tests also check that a nearly collapsed Bézier handle cannot taper a long stroke, that a shallow bow in depth stays visible in front of a plane, and that two translucent faces cover their shared edge exactly once near the eye.
+
 ## After preview 8
 
 We compared the optimized renderer (`6e025c9`) with preview 8 (`9130db8`) on Linux x86-64 using Blood 0.0.28 and Manim `055931a09`. All 799 frames in each coverage mode matched byte for byte, including fresh draws and two-worker draws. The 26 default and 13 shared-coverage benchmark digests also matched at one and eight workers. No reference images or tolerances changed.
