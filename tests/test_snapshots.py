@@ -910,6 +910,13 @@ class SnapshotTest(unittest.TestCase):
             np.asarray(scene.get_image())[:, :, :3], np.asarray(expected), atol=1
         )
 
+    def test_singular_field_reports_invalid_projection(self):
+        field = ColorField(np.ones((2, 2, 4)), [[-1, 0, 0], [0, 0, 0], [1, 0, 0]])
+        scene = Scene(renderer=Blood())
+        nodes, cfg = self.builder.build(scene.camera, [Square().set_fill(field)])
+        with pytest.raises(CapabilityError, match="color field"):
+            fresh_pixels(nodes, cfg)
+
     def test_shared_field_keeps_each_paths_opacity(self):
         field = ColorField(np.ones((2, 2, 4)), [[-5, 2, 0], [5, 2, 0], [-5, -2, 0]])
         scene = Scene(renderer=Blood())
@@ -1027,6 +1034,35 @@ class SnapshotTest(unittest.TestCase):
             renderer.render(meshes, mesh_cfg)
             renderer.render(nodes, cfg)
             assert over.call_count == 1
+
+    def test_damage_ignores_unfinished_cubic_at_eye_plane(self):
+        mover = Dot()
+        square = Square(fill_opacity=1)
+        square.start_new_path(np.array([1.0, 1.0, self.scene.camera.focal_distance]))
+        objects = [mover, square, *(Dot() for _ in range(14))]
+        renderer = self.renderer()
+        with np.errstate(divide="ignore", invalid="ignore"):
+            renderer.render(*self.builder.build(self.scene.camera, objects))
+            mover.shift([2, 0, 0])
+            nodes, cfg = self.builder.build(self.scene.camera, objects)
+            actual = renderer.render(nodes, cfg).pixels()
+            np.testing.assert_array_equal(actual, fresh_pixels(nodes, cfg))
+
+    def test_large_static_path_stays_in_saved_prefix(self):
+        camera = Scene(renderer=Blood()).camera
+        plot = VMobject().set_points_as_corners(
+            np.linspace([-6, 0, 0], [6, 0, 0], 3000)
+        )
+        dot = Dot()
+        objects = [plot, *(Dot() for _ in range(14)), dot]
+        renderer = self.renderer()
+        renderer.render(*self.builder.build(camera, objects))
+        dot.shift([1, 0, 0])
+        nodes, cfg = self.builder.build(camera, objects)
+        with patch.object(native, "over", wraps=native.over) as over:
+            actual = renderer.render(nodes, cfg).pixels()
+            over.assert_called_once()
+        np.testing.assert_array_equal(actual, fresh_pixels(nodes, cfg))
 
     def test_patch_replays_overlapping_paths_in_order(self):
         scene = Scene(renderer=Blood())

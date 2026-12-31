@@ -6,11 +6,10 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
-from manim.renderer._view import display_points
 from manim.renderer.snapshot import STROKE_WIDTH_UNIT, RPath
 
 from . import native
-from .encoding import _uses_field
+from .encoding import _path_points, _uses_field
 
 
 def _stroke_extent(stroke):
@@ -25,12 +24,14 @@ def _stroke_extent(stroke):
 def _bounds(node, batch):
     """The projected cubic hull plus the widest stroke extent and AA fringe."""
     path = node.payload
-    points = display_points(batch.config.camera, node, path.points)
+    points = _path_points(node, batch.config.camera)
     if not len(points):
         return (0, 0, 0, 0)
     # Match packet precision before computing bounds. Control points, not
     # just anchors, are needed for overshooting Bézier segments.
     xy = np.asarray(points[:, :2] * batch.scale + batch.offset, dtype=np.float32)
+    if not np.isfinite(xy).all():
+        return (0, 0, batch.config.pixel_width, batch.config.pixel_height)
     radius = (
         max(
             (
@@ -115,7 +116,7 @@ class _Layer:
         return native.patch(self.pixels, bg, *patches[0], more=patches[1:])
 
 
-def _plan_layer(nodes, keys, batch, bg, previous):
+def _plan_layer(nodes, keys, batch, bg, previous, prefix):
     # For a moving suffix PrefixMemo is cheaper. Only build a clean plate
     # when a few movers precede enough cached paths to pay for a replay.
     if len(keys) < 16 or not previous:
@@ -123,6 +124,10 @@ def _plan_layer(nodes, keys, batch, bg, previous):
     moving = []
     for i, k in enumerate(keys):
         if k not in previous:
+            # A large static command can be absent just because it exceeded
+            # the command cache limit. Save its pixels rather than redraw it.
+            if i < prefix:
+                return None
             moving.append(i)
             if len(moving) > 8 or _uses_field(nodes[i].payload):
                 return None

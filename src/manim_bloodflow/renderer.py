@@ -166,7 +166,7 @@ class BloodRenderer:
         if layer is not None and not layer.matches(keys):
             layer = None
         if layer is None and not start and not self.options.shared_edges:
-            layer = _plan_layer(nodes, keys, batch, bg, previous)
+            layer = _plan_layer(nodes, keys, batch, bg, previous, save)
         if layer is not None:
             pixels = layer.render(nodes, batch, bg)
             if pixels is not None:
@@ -230,12 +230,12 @@ class BloodRenderer:
             raise RuntimeError("Bloodflow renderer is closed")
         if config.background_image is not None:
             raise CapabilityError("Bloodflow does not yet support background images")
+        self._state = RendererState.OPEN
         pictures = (
             self._pictures(config.camera_views)
             if config.camera_views or self._views
             else {}
         )
-        self._state = RendererState.OPEN
         opt = self.options
         cam = config.camera
         w, h = config.pixel_width, config.pixel_height

@@ -232,13 +232,19 @@ def _stroke_style(stroke):
     return _CAPS[stroke.cap.name], _JOINS[stroke.joint.name]
 
 
+def _path_points(node, camera):
+    # A path under construction can have a trailing anchor with no cubic.
+    # It isn't drawn and its projection need not be finite.
+    points = display_points(camera, node, node.payload.points)
+    return points[: len(points) // 4 * 4]
+
+
 def _path(dest, node, batch):
     config, scale, offset = batch.config, batch.scale, batch.offset
     path = node.payload
     check_path_paints(path, "Bloodflow")
     cam = config.camera
-    points = display_points(cam, node, path.points)
-    points = points[: len(points) // 4 * 4]
+    points = _path_points(node, cam)
     if not len(points):
         return
     # Exact shared anchors imply one contour. Preserve Manim's tolerance
@@ -355,4 +361,9 @@ class _Batch:
 
     def pack(self, shared_edges=False):
         parts = [b"\xfb\xff\xff\xff", *self.parts] if shared_edges else self.parts
-        return native.with_fields(parts, self.fields)
+        try:
+            return native.with_fields(parts, self.fields)
+        except np.linalg.LinAlgError as exc:
+            raise CapabilityError(
+                "Bloodflow color field axes must span a plane"
+            ) from exc
