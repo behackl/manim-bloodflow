@@ -129,16 +129,16 @@ We timed **renderer calls** on the same scenes, excluding scene updates, snapsho
 
 | Scene at 1080p | Cairo | Bloodflow · 1 thread | Bloodflow · 8 threads |
 | --- | ---: | ---: | ---: |
-| Trefoil | 256.96 ms | 39.22 ms | **8.59 ms** |
-| Sphere (64 × 48) | 116.88 ms | 24.30 ms | **4.78 ms** |
-| 600 dots | 13.38 ms | 2.67 ms | **1.86 ms** |
-| Moving math | 18.94 ms | 11.28 ms | **3.96 ms** |
-| Dense plot | 8.30 ms | 7.64 ms | **2.52 ms** |
-| Translucent cube | **1.93 ms** | 67.84 ms | 9.53 ms |
+| Trefoil | 255.09 ms | 38.62 ms | **8.32 ms** |
+| Sphere (64 × 48) | 116.99 ms | 23.09 ms | **4.60 ms** |
+| 600 dots | 13.19 ms | 2.50 ms | **1.85 ms** |
+| Moving math | 18.86 ms | 9.02 ms | **3.55 ms** |
+| Dense plot | 8.04 ms | 6.22 ms | **2.27 ms** |
+| Translucent cube | **1.92 ms** | 32.41 ms | 4.94 ms |
 
 **Why does the cube flip the result?** Cairo shades six faces at their centers and paints them back to front. Bloodflow computes lighting and depth for both the front and back surfaces at each covered sample. Per-sample depth matters when surfaces intersect, but a convex cube has no such intersections. On the trefoil, Cairo has thousands of faces to turn into paths. The two renderers don't produce identical pictures.
 
-Medians over ten frames after two warm-ups on a Ryzen 7 7700X, Linux x86-64, Blood 0.0.28, generic CPU wheel. [Measurement notes](docs/AUDIT.md#build-and-timing-checks) · [Run the benchmarks](#benchmarks)
+Medians over ten frames after two warm-ups on a Ryzen 7 7700X, Linux x86-64, Blood 0.0.28, generic CPU wheel. [Measurement notes](docs/AUDIT.md#after-preview-8) · [Run the benchmarks](#benchmarks)
 
 ## Development
 
