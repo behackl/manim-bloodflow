@@ -298,6 +298,17 @@ class SnapshotTest(unittest.TestCase):
                     img, self.image(path, options=Blood(parallel=True))
                 )
 
+    def test_short_butt_stroke_turns_continuously(self):
+        # Cross the 0.1px taper threshold on a chord shorter than its radius.
+        header = b"BFC1" + bytes(4) + native.cubic_header(b"", b"\xff" * 4, 40, (1, 2))
+
+        def stroke(h):
+            x = np.linspace(20, 22.5, 4)
+            points = np.column_stack((x, [24, 24 + h, 24 + h, 24])).astype("<f4")
+            return native.draw(48, 48, header + points.tobytes())[:, :, 3]
+
+        np.testing.assert_allclose(stroke(0.0836), stroke(0.0837), atol=2)
+
     def test_curved_caps_use_endpoint_tangents(self):
         # Quarter circle: vertical at the start, horizontal at the end.
         arc = np.array([[36, 32], [36, 21], [27, 12], [16, 12]], dtype=float)

@@ -88,11 +88,17 @@ priv fn handle(p: Point, a: Point, b: Point, q: Point) -> Point {
     q
 }
 
-// Even a flat chord can turn sharply at a short endpoint handle. Sweep
-// that turn locally if rotating one end would taper the chord by more
-// than 0.1px (10% for hairlines). Projected radius loss = |u-v|²/(2r).
-priv fn sharp_turn(u: Point, v: Point, r: f64) -> bool {
-    u.plus(v.neg()).norm2() > 0.2 * r * r.min(1.0)
+// A short handle can taper an entire chord. Ease the body back to its
+// chord normal as projected radius loss |u-v|²/(2r) grows from 0.1 to
+// 0.2px (10–20% for hairlines). A hard switch pops at short butt ends.
+priv fn body_normal(cap: Point, chord: Point, r: f64) -> Point {
+    let delta = chord.plus(cap.neg())
+    let limit = 0.2 * r * r.min(1.0)
+    let d2 = delta.norm2()
+    if d2 <= limit { return cap }
+    if d2 >= 2.0 * limit { return chord }
+    let n = cap.plus(delta.scale(d2 / limit - 1.0))
+    n.scale(r / n.norm2().sqrt())
 }
 
 pub fn Stroke.contour(mut s: Stroke, path: [Edge], width: f64, head: Point, tail: Point) fails { BadPacket } {
@@ -106,10 +112,9 @@ pub fn Stroke.contour(mut s: Stroke, path: [Edge], width: f64, head: Point, tail
     // used to find the interior joins. Closed seams have no caps.
     let entry = if closed { first } else { offset_normal(Edge { a: start, b: head }, r) }
     let exit = if closed { first } else { offset_normal(Edge { a: tail, b: end }, r) }
-    let from = entry
-    if !closed && sharp_turn(entry, first, r) {
-        corner(mut s.edges, start, entry, first, r, 0)?
-        from = first
+    let from = body_normal(entry, first, r)
+    if from.x != entry.x || from.y != entry.y {
+        corner(mut s.edges, start, entry, from, r, 0)?
     }
     let n = first
     for i in 0..path.len() {
@@ -135,9 +140,10 @@ pub fn Stroke.contour(mut s: Stroke, path: [Edge], width: f64, head: Point, tail
                 }
             }
         } else if !closed {
-            if sharp_turn(n, exit, r) {
-                corner(mut s.edges, end, n, exit, r, 0)?
-            } else { to = exit }
+            to = body_normal(exit, n, r)
+            if to.x != exit.x || to.y != exit.y {
+                corner(mut s.edges, end, to, exit, r, 0)?
+            }
         }
         side(mut s.edges, e.a.plus(from), e.b.plus(to))?
         side(mut s.edges, e.b.plus(to.neg()), e.a.plus(from.neg()))?
