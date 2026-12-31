@@ -90,7 +90,7 @@ priv fn depth_path(mut bins: Bins, cam: Camera, group: u64, mut r: std.bytes.Rea
     let width = number(mut r)?
     if width < 0.0 { fail BadPacket {} }
     let color = vec3(mut r)?
-    let mat = Material { group, lit: false, roughness: 0.5, metallic: 0.0, emission: ZERO }
+    let mat = Material { group, lit: false, exponent: 30.0, metallic: 0.0, emission: ZERO }
     let path = DepthPath { cam, mat, color, radius: width * 0.5, anchor: bins.vertices.len() }
     for i in 0..curves {
         let a = vec3(mut r)?

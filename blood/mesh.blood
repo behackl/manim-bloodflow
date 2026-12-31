@@ -33,7 +33,7 @@ priv fn blend3(a: V3, b: V3, c: V3, weights: V3) -> V3 {
 priv struct Light { pos: V3, power: V3 }
 @derive(Copy)
 priv struct Material {
-    group: u64, roughness: f64, metallic: f64, emission: V3, outline: u64 = 0,
+    group: u64, exponent: f64, metallic: f64, emission: V3, outline: u64 = 0,
     texture: u32 = 0, lit: bool, translucent: bool = false, facing: bool = false,
 }
 @derive(Copy)
@@ -72,8 +72,7 @@ priv fn shade(cam: Camera, lights: [Light], mat: Material, v: Vertex) -> V3 {
     let view = eye.minus(v.pos).unit()
     let n = v.normal.unit()
     if n.dot(view) < 0.0 { n = n.scale(-1.0) }
-    let r = mat.roughness.max(0.03)
-    let exponent = 2.0 / (r * r * r * r) - 2.0
+    let exponent = mat.exponent
     let diffuse = v.base.scale(1.0 - mat.metallic)
     let dielectric = 0.04 * (1.0 - mat.metallic)
     let f0 = v.base.scale(mat.metallic).plus(V3 { x: dielectric, y: dielectric, z: dielectric })
@@ -368,8 +367,7 @@ priv fn light4(cam: Camera, lights: [Light], mat: Material, pos: Quad, normal: Q
     let view = broadcast(eye).sub(pos).unit()
     let n = normal.unit()
     n = n.scale(std.simd.f64x4.select(n.dot(view) < lanes(0.0), lanes(-1.0), lanes(1.0)))
-    let r = mat.roughness.max(0.03)
-    let exponent = 2.0 / (r * r * r * r) - 2.0
+    let exponent = mat.exponent
     let diffuse = base.scale(lanes(1.0 - mat.metallic))
     let d = lanes(0.04 * (1.0 - mat.metallic))
     let f0 = base.scale(lanes(mat.metallic)).add(Quad { x: d, y: d, z: d })
@@ -610,7 +608,9 @@ priv fn mesh_layer(mut g: Grid, mut dst: [u8], mut r: std.bytes.Reader) -> Scene
         let facing = (flags & 16) != 0
         let view = cam
         if facing { view.preprojected = true; view.sx /= zoom; view.sy /= zoom }
-        let mat = Material { group, lit, roughness, metallic, emission, translucent, facing }
+        let rough = roughness.max(0.03)
+        let exponent = 2.0 / (rough * rough * rough * rough) - 2.0
+        let mat = Material { group, lit, exponent, metallic, emission, translucent, facing }
         if (flags & 8) != 0 {
             let w = word(mut r)?
             let h = word(mut r)?

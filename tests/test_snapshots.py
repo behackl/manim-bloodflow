@@ -1170,7 +1170,9 @@ class SnapshotTest(unittest.TestCase):
             )
 
     def test_parallel_mesh_band_tail_hdr_and_mixed_visibility(self):
-        # 161x91 exercises both a partial SIMD group and a short last band.
+        # Exercise the parallel bloom pyramid (first mip > 16K pixels),
+        # a partial SIMD group and a short last band.
+        self.builder = FrameBuilder(259, 269)
         first = triangle([-1.0, 1.0, 0.0], "#B32277", PbrMaterial(emissive=(2, 0, 0)))
         second = triangle([1.0, -1.0, 0.0], "#118855", PbrMaterial(roughness=0.37))
         overlay = Circle(radius=1.6, stroke_width=5).fix_in_frame()

@@ -112,8 +112,11 @@ priv fn transfer() -> Transfer {
 @inline(always)
 priv fn encode(table: Transfer, value: f64, reinhard: bool) -> u8 {
     if value <= 0.0 { return 0 }
-    let x = if reinhard { value / (1.0 + value) } else { value.min(1.0) }
-    let low = table.lower[(x * 4096.0).to_u64()]
+    if !reinhard && value >= 1.0 { return 255 }
+    let x = if reinhard { value / (1.0 + value) } else { value }
+    // The bucket is in 0..=4096. Convert to a small integer before widening
+    // the index; a general f64-to-u64 conversion costs more on x86-64.
+    let low = table.lower[(x * 4096.0).to_u32().to_u64()]
     let distance = x - table.thresholds[low.to_u64()]
     if distance.abs() < 1e-14 { return srgb(x) }
     if distance > 0.0 { low + 1 } else { low }
