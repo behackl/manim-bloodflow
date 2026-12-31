@@ -45,12 +45,11 @@ priv fn read_outlines(mut bins: Bins, cam: Camera, base: u64, n: u64, mut r: std
     }
 }
 
-// A half-open top-left rule. Reversing the winding reverses which edge
-// direction is inclusive. This avoids applying opacity twice on fan seams.
+// Complementary top-left tests on the same determinant. A tolerance in
+// barycentric space would depend on the *opposite* vertex of each face.
 @inline(always)
-priv fn owns(weight: simd<f64, 4>, a: Point, b: Point, inv: f64) -> simd<bool, 4> {
-    let forward = a.y < b.y || (a.y == b.y && a.x > b.x)
-    if forward == (inv > 0.0) { weight >= lanes(-EDGE_TOLERANCE) } else { weight > lanes(EDGE_TOLERANCE) }
+priv fn owns(det: simd<f64, 4>, edge: RasterEdge) -> simd<bool, 4> {
+    if edge.inv > 0.0 { det >= lanes(0.0) } else { det < lanes(0.0) }
 }
 
 @derive(Copy)

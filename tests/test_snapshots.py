@@ -39,6 +39,7 @@ from manim.renderer._view import eye
 from manim.renderer.cairo import CairoRenderer
 from manim.renderer.frame import FrameBuilder
 from manim.renderer.protocol import CapabilityError, RendererFactory
+from manim.utils.bezier import split_bezier
 from PIL import Image
 from PIL.Image import Resampling
 
@@ -277,6 +278,25 @@ class SnapshotTest(unittest.TestCase):
         clipped = self.image(path)
         path.joint_type = LineJointType.BEVEL
         np.testing.assert_array_equal(clipped, self.image(path))
+
+    def test_short_cap_handle_does_not_taper_the_stroke(self):
+        # The vertical tangent turns horizontal within a fraction of a pixel.
+        # Splitting the same curve must not change the width of its body.
+        _, cfg = self.builder.build(self.scene.camera, [])
+        scale, offset = encoding._view(cfg)
+        pixels = np.array([[10, 50], [10, 50.001], [80, 50], [90, 50]])
+        points = np.column_stack(((pixels - offset) / scale, np.zeros(4)))
+        width = 10 / (encoding.STROKE_WIDTH_UNIT * scale[0])
+        for controls in (points, split_bezier(points, 0.5)):
+            for order in (controls, controls[::-1]):
+                path = VMobject(color=WHITE, stroke_width=width).set_points(order)
+                img = self.image(path)
+                assert np.all(img[45:55, 10:90, 0] == 255)
+                assert not img[:45, 10:90, 0].any()
+                assert not img[55:, 10:90, 0].any()
+                np.testing.assert_array_equal(
+                    img, self.image(path, options=Blood(parallel=True))
+                )
 
     def test_curved_caps_use_endpoint_tangents(self):
         # Quarter circle: vertical at the start, horizontal at the end.
@@ -609,6 +629,35 @@ class SnapshotTest(unittest.TestCase):
         img = self.image(quad, options=Blood(samples=4))[:, :, 0]
         assert np.all(img[15:76, 50:111] == 255)
         assert np.any((img > 0) & (img < 255))
+
+    def test_translucent_shared_edge_at_eye(self):
+        self.builder = FrameBuilder(101, 101)
+        camera = self.scene.camera
+        camera.frame_width = camera.frame_height = 10.1
+        camera.set_focal_distance(1)
+        # The centre column is just to the right of the shared edge. Moving
+        # either opposite vertex to the eye clips that face into a huge quad
+        # but must not change which face covers the column.
+        cases = [
+            [[-1e-6, 10, 0], [-1e-6, -10, 0], [-10, 0, left], [10, 0, right]]
+            for left, right in ((0, 0), (0, 1), (1, 0))
+        ]
+        # Clip the shared edge itself. Computing the cut separately in
+        # opposite directions can put samples on different sides.
+        cases.append([[-14, 2, 0], [14, -2, 1.08], [4, 28, 0], [-4, -28, 0]])
+        for points in cases:
+            for winding in (1, -1):
+                mesh = MeshMobject(
+                    points=np.array(points),
+                    triangles=np.array([[0, 1, 2], [0, 3, 1]])[:, ::winding],
+                    color=WHITE,
+                    material=UnlitMaterial(),
+                ).set_opacity(0.5)
+                img = self.image(mesh)
+                assert np.all(img[20:81, 20:81] == [128, 128, 128, 255])
+                np.testing.assert_array_equal(
+                    img, self.image(mesh, options=Blood(parallel=True))
+                )
 
     def test_translucent_intersections_are_sorted_per_sample(self):
         a = triangle([-2, 2, 0], "#FF0000").set_opacity(0.5)

@@ -88,6 +88,13 @@ priv fn handle(p: Point, a: Point, b: Point, q: Point) -> Point {
     q
 }
 
+// Even a flat chord can turn sharply at a short endpoint handle. Sweep
+// that turn locally if rotating one end would taper the chord by more
+// than 0.1px (10% for hairlines). Projected radius loss = |u-v|²/(2r).
+priv fn sharp_turn(u: Point, v: Point, r: f64) -> bool {
+    u.plus(v.neg()).norm2() > 0.2 * r * r.min(1.0)
+}
+
 pub fn Stroke.contour(mut s: Stroke, path: [Edge], width: f64, head: Point, tail: Point) fails { BadPacket } {
     if !s.styled() || path.is_empty() || width <= 0.0 { return }
     let r = width * 0.5
@@ -100,6 +107,10 @@ pub fn Stroke.contour(mut s: Stroke, path: [Edge], width: f64, head: Point, tail
     let entry = if closed { first } else { offset_normal(Edge { a: start, b: head }, r) }
     let exit = if closed { first } else { offset_normal(Edge { a: tail, b: end }, r) }
     let from = entry
+    if !closed && sharp_turn(entry, first, r) {
+        corner(mut s.edges, start, entry, first, r, 0)?
+        from = first
+    }
     let n = first
     for i in 0..path.len() {
         let e = path[i]
@@ -123,7 +134,11 @@ pub fn Stroke.contour(mut s: Stroke, path: [Edge], width: f64, head: Point, tail
                     }
                 }
             }
-        } else if !closed { to = exit }
+        } else if !closed {
+            if sharp_turn(n, exit, r) {
+                corner(mut s.edges, end, n, exit, r, 0)?
+            } else { to = exit }
+        }
         side(mut s.edges, e.a.plus(from), e.b.plus(to))?
         side(mut s.edges, e.b.plus(to.neg()), e.a.plus(from.neg()))?
         if !shared && i + 1 < path.len() { corner(mut s.edges, e.b, n, next, r, s.join)? }

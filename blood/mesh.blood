@@ -131,9 +131,25 @@ priv fn bin(mut bins: Bins, cam: Camera, mat: Material, a: u64, b: u64, c: u64) 
     enqueue(mut bins, Primitive { a, b, c, material: mat, depth_ceiling, inv_measure: 1.0 / area, left, right, top, bottom })?
 }
 
+// A shared translucent edge must use the same subtraction order on both
+// faces. Canonicalize its endpoints and carry the winding in the multiplier.
+@derive(Copy)
+priv struct RasterEdge { a: Point, b: Point, inv: f64 }
+
+@inline(always)
+priv fn raster_edge(a: Point, b: Point, inv: f64, half_open: bool) -> RasterEdge {
+    if half_open && (a.y > b.y || (a.y == b.y && a.x < b.x)) {
+        return RasterEdge { a: b, b: a, inv: -inv }
+    }
+    RasterEdge { a, b, inv }
+}
+
 // A barycentric coordinate is affine in screen space. Its maximum over
 // the entire tile (including every sample pattern) is at one corner.
-priv fn outside_edge(a: Point, b: Point, inv: f64, left: f64, top: f64) -> bool {
+priv fn outside_edge(edge: RasterEdge, left: f64, top: f64) -> bool {
+    let a = edge.a
+    let b = edge.b
+    let inv = edge.inv
     let x = if (a.y > b.y) == (inv > 0.0) { left + TILE.to_f64() } else { left }
     let y = if (b.x > a.x) == (inv > 0.0) { top + TILE.to_f64() } else { top }
     orient(a, b, Point { x, y }) * inv < -EDGE_TOLERANCE
@@ -158,8 +174,10 @@ priv fn enqueue(mut bins: Bins, move prim: Primitive) fails { BadPacket } {
                 let x = (col * TILE).to_f64()
                 let y = (row * TILE).to_f64()
                 let inv = prim.inv_measure
-                if outside_edge(a, b, inv, x, y) || outside_edge(b, c, inv, x, y)
-                    || outside_edge(c, a, inv, x, y) { continue }
+                let half_open = prim.material.translucent
+                if outside_edge(raster_edge(a, b, inv, half_open), x, y)
+                    || outside_edge(raster_edge(b, c, inv, half_open), x, y)
+                    || outside_edge(raster_edge(c, a, inv, half_open), x, y) { continue }
             }
             bins.lists[tile].push(id)
         }
@@ -185,18 +203,20 @@ priv fn submit(mut bins: Bins, cam: Camera, mat: Material, a: u64, b: u64, c: u6
     let poly = [a, a, a, a]
     let count: u64 = 0
     for idx in [a, b, c] {
-        let prev = bins.vertices[last].v
-        let cur = bins.vertices[idx].v
-        let inside = cur.pos.z <= near
-        if (prev.pos.z <= near) != (cur.pos.z <= near) {
-            let t = (near - prev.pos.z) / (cur.pos.z - prev.pos.z)
-            let pos = prev.pos.scale(1.0 - t).plus(cur.pos.scale(t))
+        let inside = bins.vertices[idx].v.pos.z <= near
+        if (bins.vertices[last].v.pos.z <= near) != inside {
+            // Clip from inside to outside regardless of traversal, so shared
+            // intersections also project to bit-identical endpoints.
+            let start = bins.vertices[if inside { idx } else { last }].v
+            let end = bins.vertices[if inside { last } else { idx }].v
+            let t = (near - start.pos.z) / (end.pos.z - start.pos.z)
+            let pos = start.pos.scale(1.0 - t).plus(end.pos.scale(t))
             pos.z = near
             let clipped = Vertex {
                 pos,
-                normal: prev.normal.scale(1.0 - t).plus(cur.normal.scale(t)),
-                base: prev.base.scale(1.0 - t).plus(cur.base.scale(t)),
-                alpha: prev.alpha + (cur.alpha - prev.alpha) * t,
+                normal: start.normal.scale(1.0 - t).plus(end.normal.scale(t)),
+                base: start.base.scale(1.0 - t).plus(end.base.scale(t)),
+                alpha: start.alpha + (end.alpha - start.alpha) * t,
             }
             poly[count] = bins.vertices.len()
             bins.vertices.push(project(cam, move clipped))
@@ -227,7 +247,9 @@ priv fn new_miss() -> Winners {
 }
 
 @inline(always)
-priv fn edge4(a: Point, b: Point, x: simd<f64, 4>, y: f64) -> simd<f64, 4> {
+priv fn edge4(edge: RasterEdge, x: simd<f64, 4>, y: f64) -> simd<f64, 4> {
+    let a = edge.a
+    let b = edge.b
     lanes((b.x - a.x) * (y - a.y)) - lanes(b.y - a.y) * (x - lanes(a.x))
 }
 
@@ -246,6 +268,10 @@ priv fn visibility(mut hits: Vec<Winners>, id: u64, bins: Bins, ox: u64, oy: u64
     let right = std.num.min(t.right, ox + TILE)
     let xs = std.simd.f64x4.from_array([0.0, 1.0, 2.0, 3.0]) + lanes(offset.x)
     let inv = lanes(t.inv_measure)
+    let half_open = !limits.is_empty() && t.material.translucent
+    let eu = raster_edge(b.p, c.p, t.inv_measure, half_open)
+    let ev = raster_edge(c.p, a.p, t.inv_measure, half_open)
+    let ew = raster_edge(a.p, b.p, t.inv_measure, half_open)
     for y in std.num.max(t.top, oy)..std.num.min(t.bottom, oy + TILE) {
         let py = y.to_f64() + offset.y
         for block in left / 4..(right + 3) / 4 {
@@ -267,13 +293,16 @@ priv fn visibility(mut hits: Vec<Winners>, id: u64, bins: Bins, ox: u64, oy: u64
                 let ry = sy - v * dy
                 inside = inside & (rx * rx + ry * ry <= lanes(t.radius * t.radius))
             } else {
-                u = edge4(b.p, c.p, x, py) * inv
-                v = edge4(c.p, a.p, x, py) * inv
-                w = edge4(a.p, b.p, x, py) * inv
-                if !limits.is_empty() && t.material.translucent {
-                    // A translucent shared edge must belong to just one face.
-                    inside = inside & owns(u, b.p, c.p, t.inv_measure) & owns(v, c.p, a.p, t.inv_measure) & owns(w, a.p, b.p, t.inv_measure)
-                } else {
+                u = edge4(eu, x, py)
+                v = edge4(ev, x, py)
+                w = edge4(ew, x, py)
+                if half_open {
+                    inside = inside & owns(u, eu) & owns(v, ev) & owns(w, ew)
+                }
+                u *= lanes(eu.inv)
+                v *= lanes(ev.inv)
+                w *= lanes(ew.inv)
+                if !half_open {
                     inside = inside & (u >= lanes(-EDGE_TOLERANCE)) & (v >= lanes(-EDGE_TOLERANCE)) & (w >= lanes(-EDGE_TOLERANCE))
                 }
             }
@@ -698,8 +727,8 @@ test "edge rejection retains the last tile corner and respects both windings" {
     for delta in offsets {
         let a = Point { x: 0.0, y: 2.0 * w + delta }
         let b = Point { x: 2.0 * w + delta, y: 0.0 }
-        assert outside_edge(a, b, inv, 0.0, 0.0) == (delta == 0.5)
-        assert outside_edge(b, a, -inv, 0.0, 0.0) == (delta == 0.5)
-        assert !outside_edge(a, b, inv, w, 0.0)
+        assert outside_edge(raster_edge(a, b, inv, false), 0.0, 0.0) == (delta == 0.5)
+        assert outside_edge(raster_edge(b, a, -inv, false), 0.0, 0.0) == (delta == 0.5)
+        assert !outside_edge(raster_edge(a, b, inv, false), w, 0.0)
     }
 }
