@@ -97,8 +97,7 @@ priv fn transfer() -> Transfer {
     let lower: Vec<u8> = []
     let thresholds: Vec<f64> = []
     for i in 0..255 {
-        let x = (i.to_f64() + 0.5) / 255.0
-        thresholds.push(if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) })
+        thresholds.push(linear(i.to_f64() + 0.5))
     }
     thresholds.push(2.0)
     let level: u64 = 0

@@ -14,8 +14,7 @@ priv fn border(mut bins: Bins, cam: Camera, a: u64, b: u64) {
     let near = cam.focal * 0.9999
     if cam.focal > 0.0 && (p.z > near || q.z > near) {
         if p.z > near && q.z > near { return }
-        let pos = p.plus(q.minus(p).scale((near - p.z) / (q.z - p.z)))
-        pos.z = near
+        let pos = near_intersection(p, q, near)
         let cut = project(cam, Vertex { pos, normal: ZERO, base: ZERO })
         if p.z > near { u = cut.p } else { v = cut.p }
     }
@@ -136,9 +135,10 @@ priv fn peel(scene: SceneData, tile: u64, ox: u64, oy: u64, offset: Point, mut h
     if layers.pixels.is_empty() {
         layers.pixels = Vec.filled<Radiance>(TILE * TILE, DARK)
         layers.limits = Vec.filled<Limit>(hits.len(), open)
+    } else {
+        for i in 0..layers.pixels.len() { layers.pixels[i] = DARK }
+        for k in 0..hits.len() { layers.limits[k] = open }
     }
-    for i in 0..layers.pixels.len() { layers.pixels[i] = DARK }
-    for k in 0..hits.len() { layers.limits[k] = open }
     let ids = scene.bins.lists[tile]
     for _ in 0..ids.len() {
         for k in 0..hits.len() { hits[k] = new_miss() }

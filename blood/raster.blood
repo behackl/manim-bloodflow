@@ -695,16 +695,18 @@ priv fn paths(mut g: Grid, mut dst: [u8], packet: [u8]) fails { BadPacket } {
             if from.y != start.y { edges.push(Edge { a: from, b: start, fill_only: true }) }
         }
         // Styled strokes sort their own outlines, not the centerline.
-        if interior.end > interior.start || (back_width > 0.0 && !under.styled()) || (width > 0.0 && !over.styled()) {
+        let draw_back = back.end > back.start && back_width > 0.0
+        let draw_outline = outline.end > outline.start && width > 0.0
+        if interior.end > interior.start || (draw_back && !under.styled()) || (draw_outline && !over.styled()) {
             sort_edges(mut edges)
         }
-        if back.end > back.start && back_width > 0.0 {
+        if draw_back {
             under.submit(mut g, mut dst, edges, back_width, Paint { style: back, pixels: packet[back.start..back.end], a, b })
         }
         if interior.end > interior.start {
             submit_path(mut g, mut dst, edges, 0.0, Paint { style: interior, pixels: packet[interior.start..interior.end], a, b })
         }
-        if outline.end > outline.start && width > 0.0 {
+        if draw_outline {
             over.submit(mut g, mut dst, edges, width, Paint { style: outline, pixels: packet[outline.start..outline.end], a, b })
         }
     }

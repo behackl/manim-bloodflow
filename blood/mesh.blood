@@ -167,6 +167,13 @@ priv fn enqueue(mut bins: Bins, move prim: Primitive) fails { BadPacket } {
     bins.primitives.push(move prim)
 }
 
+// A crossing segment, shared by depth strokes and polygon borders.
+priv fn near_intersection(p: V3, q: V3, near: f64) -> V3 {
+    let cut = p.plus(q.minus(p).scale((near - p.z) / (q.z - p.z)))
+    cut.z = near
+    cut
+}
+
 // Clip before division. Interpolate all varyings on the new near-plane edge.
 priv fn submit(mut bins: Bins, cam: Camera, mat: Material, a: u64, b: u64, c: u64) fails { BadPacket } {
     let near = cam.focal * 0.9999

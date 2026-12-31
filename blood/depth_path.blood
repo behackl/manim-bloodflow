@@ -19,8 +19,7 @@ priv fn capsule(mut bins: Bins, path: DepthPath, start: V3, end: V3) fails { Bad
     let q = end
     if cam.focal > 0.0 && (p.z > near || q.z > near) {
         if p.z > near && q.z > near { return }
-        let cut = p.plus(q.minus(p).scale((near - p.z) / (q.z - p.z)))
-        cut.z = near
+        let cut = near_intersection(p, q, near)
         if p.z > near { p = cut } else { q = cut }
     }
     // When the whole segment projects onto one point, use the nearer end.
