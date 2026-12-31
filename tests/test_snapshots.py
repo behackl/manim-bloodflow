@@ -475,6 +475,22 @@ class SnapshotTest(unittest.TestCase):
         assert img[45, 78, 0] == 255
         assert img[43, 78, 0] == 0
 
+    def test_depth_stroke_tracks_camera_and_pixel_scale(self):
+        path = Line([-2, 0, 1], [2, 0, 1], stroke_width=40).set_sort_by_depth(True)
+        nodes, cfg = self.builder.build(self.scene.camera, [path, triangle(0)])
+        renderer = Blood().create()
+        self.addCleanup(renderer.close)
+        renderer.render(nodes, cfg)
+        moved = replace(cfg.camera, center=np.array([0.0, 1.0, 0.0]))
+        for camera in (moved, replace(moved, frame_width=moved.frame_width / 2)):
+            view = replace(cfg, camera=camera)
+            fresh = Blood().create()
+            self.addCleanup(fresh.close)
+            np.testing.assert_array_equal(
+                renderer.render(nodes, view).pixels(),
+                fresh.render(nodes, view).pixels(),
+            )
+
     def test_depth_path_limits_and_fixed_overlay(self):
         plane = triangle(0, "#0000FF")
         square = Square(

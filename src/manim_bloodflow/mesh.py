@@ -56,18 +56,37 @@ def _linear_rgb(rgb):
     return tuple(srgb_to_linear(np.clip(rgb, 0, 1)))
 
 
-def _depth_path(node, config):
-    """Submit solid opaque 3D cubics to the same visibility pass as meshes."""
+def _depth_path(node, config, previous, keep):
+    """Reuse unlit paints across camera moves, never the projected points."""
     path, cam = node.payload, config.camera
     if not isinstance(node.placement, InScene):
         raise CapabilityError("Depth-tested paths must be in scene coordinates")
+    # Stroke widths depend on the horizontal pixel scale. A lit fill also
+    # depends on the view and lights, so compute it for every frame.
+    key = None
+    if node.key is not None and isinstance(path.material, UnlitMaterial):
+        key = (node.key, "depth", config.pixel_width, cam.frame_width)
+    headers = previous.get(key) if key is not None else None
+    if headers is None:
+        headers = tuple(_depth_headers(node, config))
+    if key is not None:
+        keep[key] = headers
+    if not headers:
+        return []
+    data = np.asarray(
+        (path.points - cam.center) @ cam.rotation.T, dtype="<f4"
+    ).tobytes()
+    return [header + data for header in headers]
+
+
+def _depth_headers(node, config):
+    path, cam = node.payload, config.camera
     check_path_paints(path, "Bloodflow")
     points = path.points
     if not len(points):
         return
     if len(points) % 4:
         raise CapabilityError("Expected complete depth-tested cubics")
-    data = None
     for width, paint in _depth_paints(path, config):
         if not isinstance(paint, RSolidColor) or paint.rgba[3] < 1:
             raise CapabilityError("Depth-tested paths require opaque solid paints")
@@ -80,19 +99,12 @@ def _depth_path(node, config):
             lit = lit_color(node, cam, config.lights, config.ambient, "Bloodflow")
             if lit is not None:
                 rgb = lit[0, :3]
-        if data is None:
-            data = np.asarray(
-                (points - cam.center) @ cam.rotation.T, dtype="<f4"
-            ).tobytes()
-        yield (
-            struct.pack(
-                "<II4f",
-                0xFFFFFFFF,
-                len(points) // 4,
-                width,
-                *_linear_rgb(tuple(rgb.tolist())),
-            )
-            + data
+        yield struct.pack(
+            "<II4f",
+            0xFFFFFFFF,
+            len(points) // 4,
+            width,
+            *_linear_rgb(tuple(rgb.tolist())),
         )
 
 
@@ -324,7 +336,7 @@ def mesh_packet(ordered, config, opt, bg, previous, resources, pictures):
             and cam.focal_distance is not None
             and not node.is_fixed_in_frame
         ):
-            records = list(_depth_path(node, config))
+            records = _depth_path(node, config, previous, resources)
             if not records:
                 continue
         else:
