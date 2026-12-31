@@ -701,6 +701,20 @@ class SnapshotTest(unittest.TestCase):
                 expected,
             ]
 
+    def test_lit_translucent_face_matches_uniform_texture(self):
+        face = triangle([-1, 2, 0], material=PbrMaterial(roughness=0.37))
+        face.set_vertex_colors(np.column_stack([np.ones((3, 3)), [0.1, 0.6, 1]]))
+        face.set_stroke(color="#2EDAC3", width=12, opacity=0.7)
+        # A white texel forces individual samples instead of four-wide shading.
+        textured = face.copy()
+        textured.uvs = np.zeros((3, 2))
+        textured.texture = np.full((1, 1, 4), 255, dtype=np.uint8)
+        for samples in (1, 4):
+            opts = Blood(samples=samples)
+            np.testing.assert_array_equal(
+                self.image(face, options=opts), self.image(textured, options=opts)
+            )
+
     def test_texture_uvs_survive_clipping_and_perspective(self):
         mesh = triangle(0, "#00FF00")
         # The apex lies behind the eye. The ray through the centre still

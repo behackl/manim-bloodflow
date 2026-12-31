@@ -69,6 +69,54 @@ priv fn texture_sample(mut sample: Vertex, texture: Texture) {
     sample.alpha *= rgba[3] / 255.0
 }
 
+priv fn outlined(bins: Bins, index: u64, x: f64, y: f64, sample: Radiance) -> Radiance {
+    let outline = bins.outlines[index - 1]
+    let d: f64 = 1e80
+    for e in bins.borders[outline.first..outline.end] { d = d.min(distance2(Point { x, y }, e.a, e.b)) }
+    let stroke = (outline.radius + 0.5 - d.sqrt()).clamp(0.0, 1.0) * outline.alpha
+    Radiance {
+        rgb: outline.color.scale(stroke).plus(sample.rgb.scale(1.0 - stroke)),
+        coverage: sample.coverage + (1.0 - sample.coverage) * stroke,
+    }
+}
+
+// Shade just the current winners. Keep depth limits and the front-to-back
+// accumulation independent of whether the samples can share lighting.
+@inline(always)
+priv fn shade_layer(scene: SceneData, hit: Winners, x: f64, y: f64) -> [Radiance; 4] {
+    let samples = [DARK; 4]
+    let first = std.simd.f64x4.lane(hit.ids, 0)
+    if first != 0.0 && std.simd.boolx4.all(hit.ids == lanes(first)) {
+        let t = scene.bins.primitives[first.to_u64() - 1]
+        if t.material.texture == 0 {
+            let color = shade4(scene, t, hit)
+            let a = scene.bins.vertices[t.a].v.alpha
+            let b = scene.bins.vertices[t.b].v.alpha
+            let c = scene.bins.vertices[t.c].v.alpha
+            let opacity = lanes(a) + hit.v * lanes(b - a) + hit.w * lanes(c - a)
+            for j in 0..4 {
+                let alpha = std.simd.f64x4.lane(opacity, j).clamp(0.0, 1.0)
+                samples[j] = Radiance { rgb: lane3(color, j).scale(alpha), coverage: alpha }
+                if t.material.outline != 0 {
+                    samples[j] = outlined(scene.bins, t.material.outline, x + j.to_f64(), y, samples[j])
+                }
+            }
+            return samples
+        }
+    }
+    for j in 0..4 {
+        let id = std.simd.f64x4.lane(hit.ids, j).to_u64()
+        if id == 0 { continue }
+        let mat = scene.bins.primitives[id - 1].material
+        let sample = interpolate(scene.bins, hit, id, j)
+        if mat.texture != 0 { texture_sample(mut sample, scene.bins.textures[mat.texture.to_u64() - 1]) }
+        let alpha = sample.alpha.clamp(0.0, 1.0)
+        samples[j] = Radiance { rgb: shade(scene.cam, scene.lights, mat, sample).scale(alpha), coverage: alpha }
+        if mat.outline != 0 { samples[j] = outlined(scene.bins, mat.outline, x + j.to_f64(), y, samples[j]) }
+    }
+    samples
+}
+
 // Depth peel only the affected tiles, front to back at each sample. Reuse
 // the existing visibility kernel. The previous (depth, submission) pair is
 // an exclusive ceiling. No fixed layer count or frame-sized fragment lists.
@@ -79,7 +127,7 @@ priv fn peel(scene: SceneData, tile: u64, ox: u64, oy: u64, offset: Point, mut h
         layers.limits = Vec.filled<Limit>(hits.len(), open)
     }
     for i in 0..layers.pixels.len() { layers.pixels[i] = DARK }
-    for k in 0..hits.len() { layers.limits[k] = Limit { depth: lanes(1e40), ids: lanes(0.0) } }
+    for k in 0..hits.len() { layers.limits[k] = open }
     let ids = scene.bins.lists[tile]
     for _ in 0..ids.len() {
         for k in 0..hits.len() { hits[k] = new_miss() }
@@ -87,28 +135,23 @@ priv fn peel(scene: SceneData, tile: u64, ox: u64, oy: u64, offset: Point, mut h
         let more = false
         for k in 0..hits.len() {
             let hit = hits[k]
+            if std.simd.boolx4.all(hit.ids == lanes(0.0)) {
+                layers.limits[k] = Limit { depth: lanes(-1e40), ids: hit.ids }
+                continue
+            }
+            let x = (ox + k * 4 % TILE).to_f64() + offset.x
+            let y = (oy + k * 4 / TILE).to_f64() + offset.y
+            let samples = shade_layer(scene, hit, x, y)
             let ceiling: [f64; 4] = [-1e40; 4]
             for j in 0..4 {
-                let id = std.simd.f64x4.lane(hit.ids, j).to_u64()
-                if id == 0 { continue }
+                if std.simd.f64x4.lane(hit.ids, j) == 0.0 { continue }
                 let i = k * 4 + j
-                let mat = scene.bins.primitives[id - 1].material
-                let sample = interpolate(scene.bins, hit, id, j)
-                if mat.texture != 0 { texture_sample(mut sample, scene.bins.textures[mat.texture.to_u64() - 1]) }
-                let alpha = sample.alpha.clamp(0.0, 1.0)
-                let rgb = shade(scene.cam, scene.lights, mat, sample).scale(alpha)
-                if mat.outline != 0 {
-                    let outline = scene.bins.outlines[mat.outline - 1]
-                    let pt = Point { x: (ox + i % TILE).to_f64() + offset.x, y: (oy + i / TILE).to_f64() + offset.y }
-                    let d: f64 = 1e80
-                    for e in scene.bins.borders[outline.first..outline.end] { d = d.min(distance2(pt, e.a, e.b)) }
-                    let stroke = (outline.radius + 0.5 - d.sqrt()).clamp(0.0, 1.0) * outline.alpha
-                    rgb = outline.color.scale(stroke).plus(rgb.scale(1.0 - stroke))
-                    alpha += (1.0 - alpha) * stroke
-                }
                 let front = layers.pixels[i]
                 let through = 1.0 - front.coverage
-                layers.pixels[i] = Radiance { rgb: front.rgb.plus(rgb.scale(through)), coverage: front.coverage + alpha * through }
+                layers.pixels[i] = Radiance {
+                    rgb: front.rgb.plus(samples[j].rgb.scale(through)),
+                    coverage: front.coverage + samples[j].coverage * through,
+                }
                 if layers.pixels[i].coverage < 1.0 {
                     ceiling[j] = std.simd.f64x4.lane(hit.depth, j)
                     more = true

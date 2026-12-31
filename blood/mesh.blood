@@ -300,11 +300,19 @@ priv fn interp(a: V3, b: V3, c: V3, hit: Winners) -> Quad {
     broadcast(a).scale(hit.u).add(broadcast(b).scale(hit.v)).add(broadcast(c).scale(hit.w))
 }
 
-priv fn shade4(cam: Camera, lights: [Light], mat: Material, hit: Winners, a: Vertex, b: Vertex, c: Vertex) -> Quad {
+@inline(always)
+priv fn lane3(q: Quad, j: u64) -> V3 {
+    V3 { x: std.simd.f64x4.lane(q.x, j), y: std.simd.f64x4.lane(q.y, j), z: std.simd.f64x4.lane(q.z, j) }
+}
+
+priv fn shade4(scene: SceneData, t: Primitive, hit: Winners) -> Quad {
+    let a = scene.bins.vertices[t.a].v
+    let b = scene.bins.vertices[t.b].v
+    let c = scene.bins.vertices[t.c].v
     let base = interp(a.base, b.base, c.base, hit)
-    if !mat.lit || lights.len() == 0 { return base }
+    if !t.material.lit || scene.lights.is_empty() { return base }
     let pos = interp(a.pos, b.pos, c.pos, hit)
-    light4(cam, lights, mat, pos, interp(a.normal, b.normal, c.normal, hit), base)
+    light4(scene.cam, scene.lights, t.material, pos, interp(a.normal, b.normal, c.normal, hit), base)
 }
 
 priv fn interpolate(bins: Bins, hit: Winners, id: u64, j: u64) -> Vertex {
@@ -413,8 +421,7 @@ priv fn block_color(scene: SceneData, hit: Winners) -> Option<Quad> {
     let first = std.simd.f64x4.lane(hit.ids, 0)
     let t = scene.bins.primitives[first.to_u64() - 1]
     if std.simd.boolx4.all(hit.ids == lanes(first)) {
-        return .Some(shade4(scene.cam, scene.lights, t.material, hit,
-                          scene.bins.vertices[t.a].v, scene.bins.vertices[t.b].v, scene.bins.vertices[t.c].v))
+        return .Some(shade4(scene, t, hit))
     }
     if !t.material.lit || scene.lights.is_empty() { return .None }
     let ids = std.simd.f64x4.to_array(hit.ids)
@@ -491,12 +498,7 @@ priv fn band(scene: SceneData,
                 match block_color(scene, hit) {
                     .Some(q) => {
                         for j in 0..4 {
-                            let color = V3 {
-                                x: std.simd.f64x4.lane(q.x, j),
-                                y: std.simd.f64x4.lane(q.y, j),
-                                z: std.simd.f64x4.lane(q.z, j),
-                            }
-                            accumulate(mut dst, mut image, table, color, block * 4 + j,
+                            accumulate(mut dst, mut image, table, lane3(q, j), block * 4 + j,
                                        ox, local_y, cam.w, glow, weight, effects.reinhard)
                         }
                         continue
