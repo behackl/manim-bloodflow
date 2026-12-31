@@ -62,9 +62,42 @@ priv fn grid(w: u64, h: u64) -> Grid {
 
 priv fn clip(x: f64, limit: u64) -> u64 { x.clamp(0.0, limit.to_f64()).to_u64() }
 
+// A rectangular fill has the same two crossings on every row. Only the
+// boundary pixels need fractional widths, even for a subpixel strip.
+priv fn fill_rectangle(g: Grid, mut dst: [u8], a: Point, b: Point, paint: Paint) {
+    let x0 = a.x.min(b.x).max(g.left.to_f64())
+    let x1 = a.x.max(b.x).min(g.right.to_f64())
+    if x0 >= x1 { return }
+    let left = x0.to_u64()
+    let right = x1.to_u64()
+    let y0 = a.y.min(b.y)
+    let y1 = a.y.max(b.y)
+    for y in std.num.max(g.top, clip(y0, g.h))..clip(y1.ceil(), g.bottom) {
+        let row = (y - g.origin) * g.w
+        let height = y1.min(y.to_f64() + 1.0) - y0.max(y.to_f64())
+        if left == right {
+            pixel(mut dst, paint, row + left, left, y, (x1 - x0) * height)
+            continue
+        }
+        pixel(mut dst, paint, row + left, left, y, ((left + 1).to_f64() - x0) * height)
+        if left + 1 < right { span(mut dst, paint, row, left + 1, right, y, height) }
+        if x1 > right.to_f64() { pixel(mut dst, paint, row + right, right, y, (x1 - right.to_f64()) * height) }
+    }
+}
+
 // Edges are sorted by their top once, and shared across all three paints.
 priv fn scan(mut g: Grid, mut dst: [u8], edges: [Edge], width: f64, paint: Paint) {
     if edges.is_empty() { return }
+    // Styled strokes omit horizontal sides. Opposite vertical edges with
+    // matching endpoints enclose a rectangle, regardless of winding.
+    if width == 0.0 && edges.len() == 2 && paint.colors.is_empty() && solid_color(paint) {
+        let u = edges[0]
+        let v = edges[1]
+        if u.a.x == u.b.x && v.a.x == v.b.x && u.a.y == v.b.y && u.b.y == v.a.y {
+            fill_rectangle(g, mut dst, u.a, v.a, paint)
+            return
+        }
+    }
     let reach = if width > 0.0 { 0.5 * (width + 1.0) } else { 0.0 }
     let first = edges[0]
     let y = std.num.max(g.top, clip(first.a.y.min(first.b.y) - reach, g.h))
@@ -770,6 +803,26 @@ test "subpixel strips keep their area across sample boundaries and scanlines" {
             assert dst[20 * row + 7] == (height * 0.75 * 255.0).round().to_u8()
             assert dst[20 * row + 11] == (height * 255.0).round().to_u8()
         }
+    }
+}
+
+test "clipped rectangular strips match ordinary winding in a worker band" {
+    let g = grid(6, 8)
+    g.origin = 3; g.top = 3; g.bottom = 5
+    g.left = 1; g.right = 5
+    let a = Point { x: 2.25, y: 3.125 }
+    let left = Edge { a, b: Point { x: a.x, y: 7.0 } }
+    let style = Brush { start: 0, end: 4 }
+    let paint = Paint { style, pixels: b"\xff\x82\x31\x99", a, b: a }
+    let ends: [f64; 4] = [-1.0, 2.75, 4.5, 6.0]
+    for x in ends {
+        let right = Edge { a: Point { x, y: left.b.y }, b: Point { x, y: a.y } }
+        let top = Edge { a: right.b, b: a }
+        let actual = Vec.filled<u8>(48, 37)
+        let reference = actual.clone()
+        scan(mut g, mut actual, [left, right], 0.0, paint)
+        scan(mut g, mut reference, [left, right, top], 0.0, paint)
+        assert actual.eq(reference)
     }
 }
 
