@@ -503,6 +503,29 @@ class SnapshotTest(unittest.TestCase):
             assert np.all(img[45, 45:116, 0] == 255)
             assert img[45, 39, 0] == img[45, 121, 0] == 0
 
+    def test_subdivision_caps_stay_behind_sloped_plane(self):
+        self.builder = FrameBuilder(121, 91)
+        camera = self.scene.camera
+        camera.frame_width, camera.frame_height = 12.1, 9.1
+        camera.set_focal_distance(20)
+        # Every control point lies behind z = .01x. Discs at internal
+        # subdivision points must not poke through the sloping surface.
+        plane = MeshMobject(
+            points=np.array([[-20, -20, -0.2], [20, -20, 0.2], [0, 20, 0]]),
+            triangles=np.array([[0, 1, 2]]),
+            color="#0000FF",
+            material=UnlitMaterial(),
+        )
+        points = np.array(
+            [[-9, 0, -0.091], [-3, 0, -0.035], [3, 0, 0.025], [9, 0, 0.089]]
+        )
+        for controls in (points, points[::-1]):
+            curve = CubicBezier(*controls, color="#FF0000", stroke_width=100)
+            curve.set_sort_by_depth(True)
+            for samples in (1, 4):
+                img = self.image(plane, curve, options=Blood(samples=samples))
+                assert not img[:, :, 0].any()
+
     def test_depth_stroke_tracks_camera_and_pixel_scale(self):
         path = Line([-2, 0, 1], [2, 0, 1], stroke_width=40).set_sort_by_depth(True)
         nodes, cfg = self.builder.build(self.scene.camera, [path, triangle(0)])

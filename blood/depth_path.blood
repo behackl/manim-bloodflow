@@ -22,9 +22,9 @@ priv fn capsule(mut bins: Bins, path: DepthPath, start: V3, end: V3) fails { Bad
         let cut = near_intersection(p, q, near)
         if p.z > near { p = cut } else { q = cut }
     }
-    // When the whole segment projects onto one point, use the nearer end.
-    let a = path_vertex(mut bins, path, if p.z >= q.z { p } else { q })?
-    let b = path_vertex(mut bins, path, if p.z >= q.z { q } else { p })?
+    // Keep path order so adjacent chords can share their round join.
+    let a = path_vertex(mut bins, path, p)?
+    let b = path_vertex(mut bins, path, q)?
     let u = bins.vertices[a].p
     let v = bins.vertices[b].p
     let radius = path.radius

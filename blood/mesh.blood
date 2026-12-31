@@ -253,6 +253,21 @@ priv fn edge4(edge: RasterEdge, x: simd<f64, 4>, y: f64) -> simd<f64, 4> {
     lanes((b.x - a.x) * (y - a.y)) - lanes(b.y - a.y) * (x - lanes(a.x))
 }
 
+// A subdivision point is not an end cap. Keep its disc only on the
+// outside of the turn, where neither segment has a closer centreline
+// point. Otherwise the endpoint depth can leak through a sloped face.
+priv fn continuation(bins: Bins, id: u64, group: u64, joint: V3, prev: bool) -> Point {
+    let zero = Point { x: 0.0, y: 0.0 }
+    if id >= bins.primitives.len() { return zero }
+    let other = bins.primitives[id]
+    if other.material.group != group { return zero }
+    let at = bins.vertices[if prev { other.b } else { other.a }]
+    let p = at.v.pos
+    if p.x != joint.x || p.y != joint.y || p.z != joint.z { return zero }
+    let end = bins.vertices[if prev { other.a } else { other.b }].p
+    Point { x: end.x - at.p.x, y: end.y - at.p.y }
+}
+
 // Keep the nearest eligible hit per sample. For peeling, report whether
 // any sample saw a second eligible hit, even one that lost the depth test.
 @inline(always)
@@ -267,6 +282,12 @@ priv fn visibility(mut hits: Vec<Winners>, id: u64, bins: Bins, ox: u64, oy: u64
     let left = std.num.max(t.left, ox)
     let right = std.num.min(t.right, ox + TILE)
     let xs = std.simd.f64x4.from_array([0.0, 1.0, 2.0, 3.0]) + lanes(offset.x)
+    let before = Point { x: 0.0, y: 0.0 }
+    let after = before
+    if t.radius > 0.0 {
+        if id > 0 { before = continuation(bins, id - 1, t.material.group, a.v.pos, true) }
+        after = continuation(bins, id + 1, t.material.group, b.v.pos, false)
+    }
     let inv = lanes(t.inv_measure)
     let half_open = !limits.is_empty() && t.material.translucent
     let eu = raster_edge(b.p, c.p, t.inv_measure, half_open)
@@ -287,7 +308,17 @@ priv fn visibility(mut hits: Vec<Winners>, id: u64, bins: Bins, ox: u64, oy: u64
                 let dy = lanes(b.p.y - a.p.y)
                 let sx = x - lanes(a.p.x)
                 let sy = lanes(py - a.p.y)
-                v = std.simd.f64x4.clamp((sx * dx + sy * dy) * inv, 0.0, 1.0)
+                let along = (sx * dx + sy * dy) * inv
+                if t.inv_measure == 0.0 {
+                    // A segment seen end-on uses its nearer endpoint.
+                    v = lanes(if b.v.pos.z > a.v.pos.z { 1.0 } else { 0.0 })
+                } else {
+                    let back = sx * lanes(before.x) + sy * lanes(before.y)
+                    let ahead = (x - lanes(b.p.x)) * lanes(after.x) + lanes((py - b.p.y) * after.y)
+                    inside = inside & ((along >= lanes(0.0)) | (back <= lanes(0.0)))
+                    inside = inside & ((along <= lanes(1.0)) | (ahead <= lanes(0.0)))
+                    v = std.simd.f64x4.clamp(along, 0.0, 1.0)
+                }
                 u = lanes(1.0) - v
                 let rx = sx - v * dx
                 let ry = sy - v * dy
