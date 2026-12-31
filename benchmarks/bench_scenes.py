@@ -42,6 +42,18 @@ from examples.knot import Trefoil
 from manim_bloodflow import Blood
 
 
+def benchmark_config(width):
+    return tempconfig(
+        {
+            "pixel_width": width,
+            "pixel_height": round(width * 9 / 16),
+            "dry_run": True,
+            "verbosity": "ERROR",
+            "background_color": "#080D19",
+        }
+    )
+
+
 def surfaces():
     for resolution in [(8, 6), (24, 16), (64, 48)]:
         scene = ThreeDScene(renderer=Blood())
@@ -306,15 +318,7 @@ def main():
             parser.error("--save is only for renderer comparisons")
         print("scene               extract   adapter    native     total  MB/frame")
     count = args.frames + 2
-    with tempconfig(
-        {
-            "pixel_width": args.width,
-            "pixel_height": round(args.width * 9 / 16),
-            "dry_run": True,
-            "verbosity": "ERROR",
-            "background_color": "#080D19",
-        }
-    ):
+    with benchmark_config(args.width):
         if args.suite != "2d":
             for name, scene in surfaces():
                 measure(name, scene, surface_frames(scene, count), args, True)

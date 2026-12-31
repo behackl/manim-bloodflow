@@ -69,24 +69,16 @@ def child(args):
     if cpus:
         os.sched_setaffinity(0, cpus)
     from .bench_scenes import (
+        benchmark_config,
         planar_scenes,
         surface_frames,
         surfaces,
-        tempconfig,
     )
 
     count = args.frames + 2
     result = {}
     cairo = args.worker == 0
-    with tempconfig(
-        {
-            "pixel_width": args.width,
-            "pixel_height": round(args.width * 9 / 16),
-            "dry_run": True,
-            "verbosity": "ERROR",
-            "background_color": "#080D19",
-        }
-    ):
+    with benchmark_config(args.width):
         if args.suite != "2d":
             for name, scene in surfaces():
                 variants = [("", {})]
