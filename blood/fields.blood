@@ -61,21 +61,7 @@ priv fn store_sample(mut dst: [u8], k: u64, color: simd<f64, 4>, cov: f64, separ
     let out = if separable && cov == 1.0 && alpha >= 254.99999999999 { fg } else {
         fg + texel(dst, k) * std.simd.f64x4.splat(1.0 - alpha * cov / 255.0)
     }
-    // Binary64 spacing at 2^52 is one. Adding this bias rounds four
-    // nonnegative channels to integers in their low mantissa bits.
-    let bias = std.simd.f64x4.splat(4503599627370496.0)
-    let rounded = out + bias
-    let error = out - (rounded - bias)
-    if separable {
-        if std.simd.boolx4.any(std.simd.f64x4.abs(error) > std.simd.f64x4.splat(0.4999999999)) { return false }
-    } else {
-        // Match round() at exact halves that rounded down to even.
-        let tie = error == std.simd.f64x4.splat(0.5)
-        rounded = std.simd.f64x4.select(tie, rounded + std.simd.f64x4.splat(1.0), rounded)
-    }
-    let bytes = std.simd.f64x4.to_array(rounded)
-    for c in 0..4 { dst[k + c] = (bytes[c].to_bits() & 255).to_u8() }
-    true
+    store_rgba(mut dst, k, out, separable)
 }
 
 @derive(Copy)
@@ -116,12 +102,6 @@ priv struct Rows {
     start: u64 = 0, end: u64 = 0,
     tags: [u64; 4] = [std.u64.MAX; 4],
     colors: Vec<simd<f64, 4>> = [],
-}
-
-@inline(always)
-priv fn texel(pixels: [u8], k: u64) -> simd<f64, 4> {
-    let p = pixels[k..k + 4]
-    std.simd.f64x4.from_array([p[0].to_f64(), p[1].to_f64(), p[2].to_f64(), p[3].to_f64()])
 }
 
 priv fn horizontal(mut cache: Rows, paint: Paint, src: u64, taps: u64) {

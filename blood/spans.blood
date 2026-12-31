@@ -9,6 +9,32 @@ priv struct Paint {
 
 priv fn solid_color(paint: Paint) -> bool { paint.style.w == 0 && paint.pixels.len() == 4 }
 
+@inline(always)
+priv fn texel(pixels: [u8], k: u64) -> simd<f64, 4> {
+    let p = pixels[k..k + 4]
+    std.simd.f64x4.from_array([p[0].to_f64(), p[1].to_f64(), p[2].to_f64(), p[3].to_f64()])
+}
+
+// Separable image filters retry the direct sum near a rounding boundary.
+@inline(always)
+priv fn store_rgba(mut dst: [u8], k: u64, out: simd<f64, 4>, separable: bool) -> bool {
+    // Binary64 spacing at 2^52 is one. Adding this bias rounds four
+    // nonnegative channels to integers in their low mantissa bits.
+    let bias = std.simd.f64x4.splat(4503599627370496.0)
+    let rounded = out + bias
+    let error = out - (rounded - bias)
+    if separable {
+        if std.simd.boolx4.any(std.simd.f64x4.abs(error) > std.simd.f64x4.splat(0.4999999999)) { return false }
+    } else {
+        // Match round() at exact halves that rounded down to even.
+        let tie = error == std.simd.f64x4.splat(0.5)
+        rounded = std.simd.f64x4.select(tie, rounded + std.simd.f64x4.splat(1.0), rounded)
+    }
+    let bytes = std.simd.f64x4.to_array(rounded)
+    for c in 0..4 { dst[k + c] = (bytes[c].to_bits() & 255).to_u8() }
+    true
+}
+
 priv fn solid(mut dst: [u8], start: u64, end: u64, color: u32) {
     let block = std.simd.u32x8.splat(color)
     let i = start
@@ -208,17 +234,27 @@ priv fn constant(mut dst: [u8], start: u64, end: u64, rgba: [u8]) {
     else { translucent(mut dst, start, end, c) }
 }
 
+// A boundary pixel and a partially covered run use the same source-over
+// arithmetic. Keep all four channels in f64 until the final byte rounding.
+@inline(always)
+priv fn blend_solid(mut dst: [u8], start: u64, end: u64, rgba: [u8], coverage: f64) {
+    let alpha = lanes(rgba[3].to_f64() * coverage / 255.0)
+    let src = std.simd.f64x4.from_array([rgba[0].to_f64(), rgba[1].to_f64(), rgba[2].to_f64(), 255.0])
+    for i in start..end {
+        let dest = texel(dst, 4 * i)
+        let _ = store_rgba(mut dst, 4 * i, dest + alpha * (src - dest), false)
+    }
+}
+
 priv fn span(mut dst: [u8], paint: Paint, row: u64, start: u64, end: u64, y: u64, coverage: f64) {
-    let stops = paint.pixels
-    if paint.style.w == 0 && coverage == 1.0 {
-        if stops.len() == 4 {
-            constant(mut dst, row + start, row + end, stops)
-            return
-        }
-        if end - start >= 16 {
-            gradient(mut dst, paint, row, start, end, y)
-            return
-        }
+    if solid_color(paint) {
+        if coverage == 1.0 { constant(mut dst, row + start, row + end, paint.pixels) }
+        else { blend_solid(mut dst, row + start, row + end, paint.pixels, coverage) }
+        return
+    }
+    if paint.style.w == 0 && coverage == 1.0 && end - start >= 16 {
+        gradient(mut dst, paint, row, start, end, y)
+        return
     }
     for x in start..end { pixel(mut dst, paint, row + x, x, y, coverage) }
 }
@@ -235,12 +271,7 @@ priv fn pixel(mut dst: [u8], paint: Paint, idx: u64, x: u64, y: u64, coverage: f
             std.bytes.store_u32_le_slice(mut dst, 4 * idx, std.bytes.load_u32_le(stops, 0))
             return
         }
-        let alpha = stops[3].to_f64() * coverage / 255.0
-        for k in 0..4 {
-            let dest = dst[4 * idx + k].to_f64()
-            let src = if k == 3 { 255.0 } else { stops[k].to_f64() }
-            dst[4 * idx + k] = (dest + alpha * (src - dest)).round().to_u8()
-        }
+        blend_solid(mut dst, idx, idx + 1, stops, coverage)
         return
     }
     let last = stops.len() / 4 - 1
@@ -289,6 +320,21 @@ test "packed source-over agrees with scalar at every byte opacity" {
     for alpha in 0..256 {
         let c: [u8; 4] = [255, 0, 91, alpha.to_u8()]
         check_span(c, origin, origin, 274)
+    }
+}
+
+test "fractional spans match scalar rounding on both sides of a tie" {
+    let dst = Vec.filled<u8>(4 * 256, 0)
+    let rgba = b"\xff\x00\x5b\xff"
+    let amounts: [f64; 5] = [0.125, 0.5 - 1e-14, 0.5, 0.5 + 1e-14, 0.875]
+    for coverage in amounts {
+        for i in 0..dst.len() { dst[i] = (i / 4).to_u8() }
+        blend_solid(mut dst, 0, 256, rgba, coverage)
+        let alpha = 255.0 * coverage / 255.0
+        for i in 0..dst.len() {
+            let bg = (i / 4).to_f64()
+            assert dst[i] == (bg + alpha * (rgba[i % 4].to_f64() - bg)).round().to_u8()
+        }
     }
 }
 

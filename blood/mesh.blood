@@ -378,10 +378,9 @@ priv fn write_sample(mut dst: [u8], index: u64, color: V3, coverage: f64, table:
         dst[k + 2] = b
         dst[k + 3] = 255
     } else {
-        let rgba = [r, g, b, 255]
-        for c in 0..4 {
-            dst[k + c] = (rgba[c].to_f64() * coverage + dst[k + c].to_f64() * (1.0 - coverage)).round().to_u8()
-        }
+        let src = std.simd.f64x4.from_array([r.to_f64(), g.to_f64(), b.to_f64(), 255.0])
+        let out = src * lanes(coverage) + texel(dst, k) * lanes(1.0 - coverage)
+        let _ = store_rgba(mut dst, k, out, false)
     }
 }
 
