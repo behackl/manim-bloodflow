@@ -47,10 +47,12 @@ priv fn upsample(level: Level, x: u64, y: u64) -> V3 {
     top.scale(1.0 - fy).plus(bot.scale(fy))
 }
 
-priv fn reconstruct(w: u64, small: Level, start: u64, mut pixels: [V3]) {
-    for i in 0..pixels.len() {
-        let p = start + i
-        pixels[i] = pixels[i].scale(0.45).plus(upsample(small, p % w, p / w).scale(0.55))
+priv fn reconstruct(w: u64, small: Level, first_row: u64, mut pixels: [V3]) {
+    for row in 0..pixels.len() / w {
+        for x in 0..w {
+            let i = row * w + x
+            pixels[i] = pixels[i].scale(0.45).plus(upsample(small, x, first_row + row).scale(0.55))
+        }
     }
 }
 
@@ -63,6 +65,9 @@ priv fn pyramid(mut level: Level, levels: u64) {
     }
 }
 
+// Keep whole scanlines together on both sides of the pyramid.
+priv const BLOOM_ROWS: u64 = 8
+
 priv fn parallel_pyramid(mut level: Level, levels: u64) needs { std.tasks.Tasks } {
     // Avoid a pool dispatch per tiny mip level.
     if level.pixels.len() < 16384 {
@@ -71,14 +76,14 @@ priv fn parallel_pyramid(mut level: Level, levels: u64) needs { std.tasks.Tasks 
     }
     if levels > 1 && level.w > 1 && level.h > 1 {
         let small = half_level(level.w, level.h)
-        let size = small.w * 8
+        let size = small.w * BLOOM_ROWS
         std.tasks.par_for_chunks_mut(mut small.pixels, size) { row, mut part =>
-            reduce_rows(level.pixels, [], level.w, level.h, 0.0, row * 8, mut part)
+            reduce_rows(level.pixels, [], level.w, level.h, 0.0, row * BLOOM_ROWS, mut part)
         }
         parallel_pyramid(mut small, levels - 1)
         let width = level.w
-        std.tasks.par_for_chunks_mut(mut level.pixels, 4096) { chunk, mut part =>
-            reconstruct(width, small, chunk * 4096, mut part)
+        std.tasks.par_for_chunks_mut(mut level.pixels, width * BLOOM_ROWS) { chunk, mut part =>
+            reconstruct(width, small, chunk * BLOOM_ROWS, mut part)
         }
     }
 }
@@ -124,49 +129,58 @@ priv fn linear(channel: f64) -> f64 {
     if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
 }
 
+priv fn inverse_srgb() -> Vec<f64> {
+    let background = Vec.filled<f64>(256, 0.0)
+    for i in 0..256 { background[i] = linear(i.to_f64()) }
+    move background
+}
+
 priv fn finish_meshes(g: Grid, mut dst: [u8], hdr: [Radiance], effects: Effects, table: Transfer) {
     let halo = half_level(g.w, g.h)
     reduce_rows([], hdr, g.w, g.h, effects.threshold, 0, mut halo.pixels)
     pyramid(mut halo, effects.levels)
-    composite(g.w, mut dst, 0, hdr, effects, table, halo)
+    composite(g.w, mut dst, 0, hdr, effects, table, halo, inverse_srgb())
 }
 
 priv fn parallel_finish(g: Grid, mut dst: [u8], hdr: [Radiance], effects: Effects, table: Transfer) needs { std.tasks.Tasks } {
     let halo = half_level(g.w, g.h)
-    let size = halo.w * 8
+    let size = halo.w * BLOOM_ROWS
     std.tasks.par_for_chunks_mut(mut halo.pixels, size) { row, mut part =>
-        reduce_rows([], hdr, g.w, g.h, effects.threshold, row * 8, mut part)
+        reduce_rows([], hdr, g.w, g.h, effects.threshold, row * BLOOM_ROWS, mut part)
     }
     parallel_pyramid(mut halo, effects.levels)
-    std.tasks.par_for_chunks_mut(mut dst, 65536) { chunk, mut part =>
-        composite(g.w, mut part, chunk * 16384, hdr, effects, table, halo)
+    let background = inverse_srgb()
+    std.tasks.par_for_chunks_mut(mut dst, 4 * g.w * BLOOM_ROWS) { chunk, mut part =>
+        composite(g.w, mut part, chunk * BLOOM_ROWS, hdr, effects, table, halo, background)
     }
 }
 
-priv fn composite(w: u64, mut dst: [u8], start: u64, hdr: [Radiance], effects: Effects, table: Transfer, halo: Level) {
+priv fn composite(w: u64, mut dst: [u8], first_row: u64, hdr: [Radiance],
+                  effects: Effects, table: Transfer, halo: Level, background: [f64]) {
     // Below half an sRGB8 step even at the steepest part of the transfer
     // curve, adding a halo to an existing byte cannot change that byte.
     let cutoff = 0.5 / (255.0 * 12.92)
-    let background = Vec.filled<f64>(256, 0.0)
-    for i in 0..256 { background[i] = linear(i.to_f64()) }
-    for i in start..start + dst.len() / 4 {
-        let k = 4 * (i - start)
-        let covered = hdr[i].coverage
-        let bloom = upsample(halo, i % w, i / w).scale(effects.intensity)
-        if covered == 0.0 && bloom.x.max(bloom.y).max(bloom.z) < cutoff { continue }
-        let color = if covered > 0.0 { hdr[i].rgb.scale(1.0 / covered).plus(bloom) } else { ZERO }
-        let channels = [color.x, color.y, color.z]
-        let halo_rgb = [bloom.x, bloom.y, bloom.z]
-        for c in 0..3 {
-            let fg = encode(table, channels[c], effects.reinhard).to_f64()
-            let bg = dst[k + c]
-            // Never tone map vector colours. Bloom requires opaque backgrounds.
-            let behind = if covered < 1.0 && halo_rgb[c] >= cutoff {
-                encode(table, background[bg.to_u64()] + halo_rgb[c], false)
-            } else { bg }
-            dst[k + c] = (fg * covered + behind.to_f64() * (1.0 - covered)).round().to_u8()
+    for row in 0..dst.len() / (4 * w) {
+        let y = first_row + row
+        for x in 0..w {
+            let index = row * w + x
+            let pixel = hdr[y * w + x]
+            let covered = pixel.coverage
+            let bloom = upsample(halo, x, y).scale(effects.intensity)
+            if covered < 1.0 && bloom.x.max(bloom.y).max(bloom.z) >= cutoff {
+                // The halo illuminates uncovered background, without tone mapping it.
+                let rgb = [bloom.x, bloom.y, bloom.z]
+                for c in 0..3 {
+                    if rgb[c] < cutoff { continue }
+                    let k = 4 * index + c
+                    dst[k] = encode(table, background[dst[k].to_u64()] + rgb[c], false)
+                }
+            }
+            if covered > 0.0 {
+                let color = pixel.rgb.scale(1.0 / covered).plus(bloom)
+                write_sample(mut dst, index, color, covered, table, effects.reinhard)
+            }
         }
-        dst[k + 3] = (255.0 * covered + dst[k + 3].to_f64() * (1.0 - covered)).round().to_u8()
     }
 }
 

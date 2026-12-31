@@ -580,6 +580,15 @@ class SnapshotTest(unittest.TestCase):
         ).fix_in_frame()
         assert self.image(hot, mask, options=opt)[45, 80, :3].tolist() == [0, 0, 0]
 
+    def test_bloom_below_threshold_preserves_translucent_mesh(self):
+        self.scene.camera.background_color = "#37593B"
+        face = triangle(0, "#9437DA").set_opacity(0.6)
+        opts = Blood(samples=4, reinhard=True)
+        np.testing.assert_array_equal(
+            self.image(face, options=opts),
+            self.image(face, options=replace(opts, bloom=1, threshold=2, parallel=True)),
+        )
+
     def test_sample_coverage_and_no_cracks(self):
         quad = MeshMobject(
             points=np.array(
