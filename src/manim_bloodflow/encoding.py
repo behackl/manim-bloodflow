@@ -108,19 +108,51 @@ def _solid(rgba):
     return native.stops(np.asarray(rgba).reshape(1, 4))
 
 
-# The raw fill packet bypasses per-node NumPy slicing and projection for
-# common unlit paths. Keep the general encoder for all other cases.
+# Common solid paths can skip NumPy projection and contour splitting.
 _FLAT = struct.Struct("<II5d4s")
+_CUBIC = struct.Struct("<8f")
 
 
-def _flat_fill(node, config, scale, offset):
+def _flat_cubic(path, scale, offset):
+    # One cubic is already a complete contour. Project its four points
+    # directly rather than allocating and slicing several tiny arrays.
+    coords = path.points.ravel().tolist()
+    if not all(map(math.isfinite, coords)):
+        return b""  # As in display_points, even a nonfinite Z drops the path.
+    ax, ay, _, bx, by, _, cx, cy, _, dx, dy, _ = coords
+    style = _stroke_style(path.stroke)
+    if style != (0, 0) and points_equal_2d((ax, ay), (dx, dy), path.tolerance):
+        dx, dy = ax, ay
+    fill = _solid(tuple(path.fill.rgba.tolist()))
+    stroke = _solid(tuple(path.stroke.paint.rgba.tolist()))
+    if not stroke:
+        return None
+    sx, sy = scale.tolist()
+    ox, oy = offset.tolist()
+    width = path.stroke.width * STROKE_WIDTH_UNIT * sx
+    try:
+        points = _CUBIC.pack(
+            ax * sx + ox,
+            ay * sy + oy,
+            bx * sx + ox,
+            by * sy + oy,
+            cx * sx + ox,
+            cy * sy + oy,
+            dx * sx + ox,
+            dy * sy + oy,
+        )
+    except OverflowError:
+        return None  # Let the general encoder handle out-of-range points.
+    return native.cubic_header(fill, stroke, width, style) + points
+
+
+def _flat_path(node, config, scale, offset):
     p = node.payload
     if (
         config.camera.focal_distance is not None
         or not isinstance(node.placement, InScene)
         or not isinstance(p.material, UnlitMaterial)
         or not isinstance(p.fill, RSolidColor)
-        or (p.stroke is not None and p.stroke.width)
         or (p.background_stroke is not None and p.background_stroke.width)
     ):
         return None
@@ -133,6 +165,12 @@ def _flat_fill(node, config, scale, offset):
         or not 0 <= p.tolerance < math.inf
     ):
         return None
+    if p.stroke is not None and p.stroke.width:
+        if len(pts) != 4 or not isinstance(p.stroke.paint, RSolidColor):
+            return None
+        if p.background_stroke is not None:
+            return None
+        return _flat_cubic(p, scale, offset)
     color = _solid(tuple(p.fill.rgba.tolist()))
     if not color:
         return b""
@@ -214,7 +252,7 @@ def _path(dest, node, batch):
         return
     # Exact shared anchors imply one contour. Preserve Manim's tolerance
     # check for approximate joins and actual compound paths.
-    if np.array_equal(points[3:-1:4, :2], points[4::4, :2]):
+    if len(points) == 4 or np.array_equal(points[3:-1:4, :2], points[4::4, :2]):
         contours = [(0, len(points))]
     else:
         contours = subpath_split_indices(points, path.tolerance, n_dims=2)
@@ -300,7 +338,7 @@ class _Batch:
 
     def command(self, node):
         if isinstance(node.payload, RPath):
-            fast = _flat_fill(node, self.config, self.scale, self.offset)
+            fast = _flat_path(node, self.config, self.scale, self.offset)
             if fast is not None:
                 return fast
             dest = bytearray()

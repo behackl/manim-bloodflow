@@ -6,7 +6,7 @@ import ctypes as ct
 import struct
 import sys
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -149,6 +149,32 @@ def with_fields(parts, fields):
     return b"".join(parts)
 
 
+@lru_cache(maxsize=256)
+def cubic_header(fill, stroke, width, style):
+    """Reuse the paint header for single cubics with the same style."""
+    header = bytearray()
+    _path_header(header, 1, 0, width, (0, 0, 0, 0), (b"", fill, stroke), (0, 0), style)
+    return bytes(header) + struct.pack("<I", 1)
+
+
+def _path_header(
+    packet, count, back_width, stroke_width, axis, paints, back_style, stroke_style
+):
+    # Optional prefix: (cap, join) for each stroke. Ordinary round draws keep
+    # the original path record and native segment fast path.
+    if back_style != (0, 0) or stroke_style != (0, 0):
+        packet.extend(struct.pack("<I4B", 0xFFFFFFFC, *back_style, *stroke_style))
+    packet.extend(struct.pack("<I6f", count, back_width, stroke_width, *axis))
+    for paint in paints:
+        if isinstance(paint, FieldRef):
+            packet.extend(struct.pack("<IId", 0xFFFFFFFD, paint.slot, paint.opacity))
+        elif isinstance(paint, GridPaint):
+            paint.write(packet)
+        else:
+            packet.extend(struct.pack("<I", len(paint) // 4))
+            packet.extend(paint)
+
+
 def append_path(
     packet,
     points,
@@ -161,19 +187,16 @@ def append_path(
     back_style=(0, 0),
     stroke_style=(0, 0),
 ):
-    # Optional prefix: (cap, join) for each stroke. Ordinary round draws keep
-    # the original path record and native segment fast path.
-    if back_style != (0, 0) or stroke_style != (0, 0):
-        packet.extend(struct.pack("<I4B", 0xFFFFFFFC, *back_style, *stroke_style))
-    packet.extend(struct.pack("<I6f", len(contours), back_width, stroke_width, *axis))
-    for paint in paints:
-        if isinstance(paint, FieldRef):
-            packet.extend(struct.pack("<IId", 0xFFFFFFFD, paint.slot, paint.opacity))
-        elif isinstance(paint, GridPaint):
-            paint.write(packet)
-        else:
-            packet.extend(struct.pack("<I", len(paint) // 4))
-            packet.extend(paint)
+    _path_header(
+        packet,
+        len(contours),
+        back_width,
+        stroke_width,
+        axis,
+        paints,
+        back_style,
+        stroke_style,
+    )
     xy = np.asarray(points, dtype="<f4")
     for start, end in contours:
         curves = xy[start:end].reshape(-1, 4, 2)

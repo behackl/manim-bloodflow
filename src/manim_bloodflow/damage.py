@@ -10,7 +10,7 @@ from manim.renderer._view import display_points
 from manim.renderer.snapshot import STROKE_WIDTH_UNIT, RPath
 
 from . import native
-from .encoding import _path, _uses_field
+from .encoding import _uses_field
 
 
 def _stroke_extent(stroke):
@@ -78,10 +78,8 @@ class _Layer:
             path = nodes[i].payload
             if not isinstance(path, RPath) or _uses_field(path):
                 return None
-            dest = bytearray()
-            _path(dest, nodes[i], batch)
-            parts[i] = bytes(dest)
-            if not dest:
+            parts[i] = batch.command(nodes[i])
+            if not parts[i]:
                 continue
             x, y, r, b = _bounds(nodes[i], config.camera, scale, offset)
             x, y, r, b = max(0, x), max(0, y), min(w, r), min(h, b)

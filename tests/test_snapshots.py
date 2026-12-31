@@ -1105,6 +1105,21 @@ class SnapshotTest(unittest.TestCase):
                 actual[:] = 23
             assert redraw.call_count >= 5
 
+    def test_flat_cubic_matches_regular_packet(self):
+        scene = Scene(renderer=Blood())
+        curve = CubicBezier(
+            *map(np.array, [[1.0, 0, 0], [2.0, 2, 0], [-1.0, 1, 0], [1.000008, 0, 0]]),
+            fill_opacity=0.4,
+            stroke_opacity=0.75,
+        )
+        nodes, cfg = self.builder.build(scene.camera, [curve, Line()])
+        batch = encoding._Batch(cfg, {}, {}, {})
+        for node in nodes:
+            fast = encoding._flat_path(node, cfg, batch.scale, batch.offset)
+            regular = bytearray()
+            encoding._path(regular, node, batch)
+            assert fast == regular
+
     def test_flat_fill_matches_regular_encoder_for_multiple_contours(self):
         scene = Scene(renderer=Blood())
         ring = Circle(radius=2, fill_color=WHITE, fill_opacity=0.8, stroke_width=0)
@@ -1121,7 +1136,7 @@ class SnapshotTest(unittest.TestCase):
         with patch.object(native, "draw", wraps=native.draw) as draw:
             baseline.render(nodes, cfg)
             assert draw.call_args.args[2][8:12] == b"\xff" * 4
-        with patch.object(encoding, "_flat_fill", return_value=None):
+        with patch.object(encoding, "_flat_path", return_value=None):
             fresh = Blood().create()
             self.addCleanup(fresh.close)
             np.testing.assert_array_equal(actual, fresh.render(nodes, cfg).pixels())
