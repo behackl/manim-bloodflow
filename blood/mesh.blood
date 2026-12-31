@@ -7,6 +7,7 @@ namespace bloodflow
 pub struct V3 { x: f64, y: f64, z: f64 }
 priv const ZERO: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
 priv const TILE: u64 = 32
+priv const EDGE_TOLERANCE: f64 = 1e-10
 priv const PI: f64 = 3.141592653589793
 
 priv fn vec3(mut r: std.bytes.Reader) -> V3 fails { BadPacket } {
@@ -131,24 +132,40 @@ priv fn bin(mut bins: Bins, cam: Camera, mat: Material, a: u64, b: u64, c: u64) 
     enqueue(mut bins, Primitive { a, b, c, material: mat, depth_ceiling, inv_measure: 1.0 / area, left, right, top, bottom })?
 }
 
+// A barycentric coordinate is affine in screen space. Its maximum over
+// the entire tile (including every sample pattern) is at one corner.
+priv fn outside_edge(a: Point, b: Point, inv: f64, left: f64, top: f64) -> bool {
+    let x = if (a.y > b.y) == (inv > 0.0) { left + TILE.to_f64() } else { left }
+    let y = if (b.x > a.x) == (inv > 0.0) { top + TILE.to_f64() } else { top }
+    orient(a, b, Point { x, y }) * inv < -EDGE_TOLERANCE
+}
+
 priv fn enqueue(mut bins: Bins, move prim: Primitive) fails { BadPacket } {
     let id = bins.primitives.len()
-    let left = prim.left
-    let right = prim.right
-    let top = prim.top
-    let bottom = prim.bottom
-    bins.primitives.push(move prim)
-    for row in top / TILE..=(bottom - 1) / TILE {
-        for col in left / TILE..=(right - 1) / TILE {
+    let layered = prim.material.translucent || prim.material.outline != 0
+    // Small triangles and round stroke capsules keep their bounding box.
+    let test_edges = prim.radius == 0.0 && prim.right - prim.left > TILE && prim.bottom - prim.top > TILE
+    for row in prim.top / TILE..=(prim.bottom - 1) / TILE {
+        for col in prim.left / TILE..=(prim.right - 1) / TILE {
             bins.entries += 1
             if bins.entries > 16_777_216 { fail BadPacket {} }
             let tile = row * bins.columns + col
-            bins.lists[tile].push(id)
-            if bins.primitives[id].material.translucent || bins.primitives[id].material.outline != 0 {
-                bins.layered[tile] = true
+            // Keep the packet limit and tile mode independent of the shortcut.
+            if layered { bins.layered[tile] = true }
+            if test_edges {
+                let a = bins.vertices[prim.a].p
+                let b = bins.vertices[prim.b].p
+                let c = bins.vertices[prim.c].p
+                let x = (col * TILE).to_f64()
+                let y = (row * TILE).to_f64()
+                let inv = prim.inv_measure
+                if outside_edge(a, b, inv, x, y) || outside_edge(b, c, inv, x, y)
+                    || outside_edge(c, a, inv, x, y) { continue }
             }
+            bins.lists[tile].push(id)
         }
     }
+    bins.primitives.push(move prim)
 }
 
 // Clip before division. Interpolate all varyings on the new near-plane edge.
@@ -248,7 +265,7 @@ priv fn visibility(mut hits: Vec<Winners>, id: u64, bins: Bins, ox: u64, oy: u64
                     // A translucent shared edge must belong to just one face.
                     inside = inside & owns(u, b.p, c.p, t.inv_measure) & owns(v, c.p, a.p, t.inv_measure) & owns(w, a.p, b.p, t.inv_measure)
                 } else {
-                    inside = inside & (u >= lanes(-1e-10)) & (v >= lanes(-1e-10)) & (w >= lanes(-1e-10))
+                    inside = inside & (u >= lanes(-EDGE_TOLERANCE)) & (v >= lanes(-EDGE_TOLERANCE)) & (w >= lanes(-EDGE_TOLERANCE))
                 }
             }
             if !std.simd.boolx4.any(inside) { continue }
@@ -651,5 +668,20 @@ priv fn parallel_mesh(scene: SceneData, mut dst: [u8], g: Grid) needs { std.task
             let scratch = Vec.filled<Radiance>(if scene.samples == 4 { TILE * TILE } else { 0 }, DARK)
             band(scene, mut part, mut scratch, table, row * columns, (row + 1) * columns)
         }
+    }
+}
+
+test "edge rejection retains the last tile corner and respects both windings" {
+    // The top-left tile ends at (w, w). The diagonal moves from just
+    // inside the far corner to just outside, then well clear of the tile.
+    let w = TILE.to_f64()
+    let inv = 1.0 / (w * w)
+    let offsets: [f64; 3] = [-0.5, 1e-10, 0.5]
+    for delta in offsets {
+        let a = Point { x: 0.0, y: 2.0 * w + delta }
+        let b = Point { x: 2.0 * w + delta, y: 0.0 }
+        assert outside_edge(a, b, inv, 0.0, 0.0) == (delta == 0.5)
+        assert outside_edge(b, a, -inv, 0.0, 0.0) == (delta == 0.5)
+        assert !outside_edge(a, b, inv, w, 0.0)
     }
 }

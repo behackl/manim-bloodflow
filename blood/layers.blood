@@ -51,7 +51,7 @@ priv fn read_outlines(mut bins: Bins, cam: Camera, base: u64, n: u64, mut r: std
 @inline(always)
 priv fn owns(weight: simd<f64, 4>, a: Point, b: Point, inv: f64) -> simd<bool, 4> {
     let forward = a.y < b.y || (a.y == b.y && a.x > b.x)
-    if forward == (inv > 0.0) { weight >= lanes(-1e-10) } else { weight > lanes(1e-10) }
+    if forward == (inv > 0.0) { weight >= lanes(-EDGE_TOLERANCE) } else { weight > lanes(EDGE_TOLERANCE) }
 }
 
 @derive(Copy)
