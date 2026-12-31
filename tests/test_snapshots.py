@@ -624,6 +624,14 @@ class SnapshotTest(unittest.TestCase):
                 255,
             ]
 
+    def test_coplanar_translucent_faces_keep_both_layers(self):
+        red = triangle(0, "#FF0000").set_opacity(0.5)
+        blue = triangle(0, "#0000FF").set_opacity(0.5)
+        self.scene.camera.background_opacity = 0
+        # Later submissions win the tie, but the other face is still visible.
+        assert self.image(red, blue)[45, 80].tolist() == [156, 0, 214, 191]
+        assert self.image(blue, red)[45, 80].tolist() == [214, 0, 156, 191]
+
     def test_outline_preserves_supplied_triangles(self):
         quad = MeshMobject(
             points=np.array(

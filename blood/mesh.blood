@@ -225,10 +225,13 @@ priv fn edge4(a: Point, b: Point, x: simd<f64, 4>, y: f64) -> simd<f64, 4> {
     lanes((b.x - a.x) * (y - a.y)) - lanes(b.y - a.y) * (x - lanes(a.x))
 }
 
-// Only the winning sample in a tile gets shaded. No full-size depth, normal
-// or material buffers. A later coplanar surface wins a tie.
+// Keep the nearest eligible hit per sample. For peeling, report whether
+// any sample saw a second eligible hit, even one that lost the depth test.
 @inline(always)
-priv fn visibility(mut hits: Vec<Winners>, id: u64, bins: Bins, ox: u64, oy: u64, offset: Point, limits: [Limit]) {
+priv fn visibility(mut hits: Vec<Winners>, id: u64, bins: Bins, ox: u64, oy: u64,
+                   offset: Point, limits: [Limit]) -> bool {
+    let overlap = false
+    let key = lanes((id + 1).to_f64())
     let t = bins.primitives[id]
     let a = bins.vertices[t.a]
     let b = bins.vertices[t.b]
@@ -282,13 +285,20 @@ priv fn visibility(mut hits: Vec<Winners>, id: u64, bins: Bins, ox: u64, oy: u64
             let depth = lanes(z) + v * lanes(b.v.pos.z - z) + w * lanes(c.v.pos.z - z)
             let index = (y - oy) * (TILE / 4) + block - ox / 4
             let old = hits[index]
-            let win = inside & (depth >= old.depth)
             if !limits.is_empty() {
                 let prev = limits[index]
-                win = win & ((depth < prev.depth) | ((depth == prev.depth) & (lanes((id + 1).to_f64()) < prev.ids)))
+                inside = inside & ((depth < prev.depth) | ((depth == prev.depth) & (key < prev.ids)))
+                overlap = overlap || std.simd.boolx4.any(inside & (old.ids != lanes(0.0)))
+            }
+            // Later submissions win ties. Only mixed blocks need masked stores.
+            let win = inside & (depth >= old.depth)
+            if !std.simd.boolx4.any(win) { continue }
+            if std.simd.boolx4.all(win) {
+                hits[index] = Winners { ids: key, depth, u, v, w }
+                continue
             }
             hits[index] = Winners {
-                ids: std.simd.f64x4.select(win, lanes((id + 1).to_f64()), old.ids),
+                ids: std.simd.f64x4.select(win, key, old.ids),
                 depth: std.simd.f64x4.select(win, depth, old.depth),
                 u: std.simd.f64x4.select(win, u, old.u),
                 v: std.simd.f64x4.select(win, v, old.v),
@@ -296,6 +306,7 @@ priv fn visibility(mut hits: Vec<Winners>, id: u64, bins: Bins, ox: u64, oy: u64
             }
         }
     }
+    overlap
 }
 
 // Four adjacent pixels on one face share the triangle, material and lights.
@@ -500,7 +511,7 @@ priv fn band(scene: SceneData,
             let interval: u64 = 0
             for id in scene.bins.lists[tile] {
                 if scene.bins.primitives[id].depth_ceiling < floor { continue }
-                visibility(mut hits, id, scene.bins, ox, oy, offset, [])
+                let _ = visibility(mut hits, id, scene.bins, ox, oy, offset, [])
                 interval += 1
                 if interval == 24 {
                     let depth = lanes(1e40)

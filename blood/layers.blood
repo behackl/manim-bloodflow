@@ -142,7 +142,10 @@ priv fn peel(scene: SceneData, tile: u64, ox: u64, oy: u64, offset: Point, mut h
     let ids = scene.bins.lists[tile]
     for _ in 0..ids.len() {
         for k in 0..hits.len() { hits[k] = new_miss() }
-        for id in ids { visibility(mut hits, id, scene.bins, ox, oy, offset, layers.limits) }
+        let overlap = false
+        for id in ids {
+            if visibility(mut hits, id, scene.bins, ox, oy, offset, layers.limits) { overlap = true }
+        }
         let more = false
         for k in 0..hits.len() {
             let hit = hits[k]
@@ -170,6 +173,7 @@ priv fn peel(scene: SceneData, tile: u64, ox: u64, oy: u64, offset: Point, mut h
             }
             layers.limits[k] = Limit { depth: std.simd.f64x4.from_array(ceiling), ids: hit.ids }
         }
-        if !more { break }
+        // Transparency alone doesn't mean there's another layer to draw.
+        if !more || !overlap { break }
     }
 }
