@@ -491,6 +491,18 @@ class SnapshotTest(unittest.TestCase):
         assert img[45, 78, 0] == 255
         assert img[43, 78, 0] == 0
 
+    def test_subpixel_depth_bow_crosses_plane(self):
+        plane = triangle(0, "#0000FF").scale(4)
+        # z(t) = -.002 + .024 t(1-t) crosses z=0 at x ≈ ±3.27.
+        pts = np.column_stack(
+            (np.linspace(-4, 4, 4), np.zeros(4), [-0.002, 0.006, 0.006, -0.002])
+        )
+        for controls in (pts, split_bezier(pts, 0.5)):
+            curve = VMobject(color="#FF0000", stroke_width=32).set_points(controls)
+            img = self.image(plane, curve.set_sort_by_depth(True))
+            assert np.all(img[45, 45:116, 0] == 255)
+            assert img[45, 39, 0] == img[45, 121, 0] == 0
+
     def test_depth_stroke_tracks_camera_and_pixel_scale(self):
         path = Line([-2, 0, 1], [2, 0, 1], stroke_width=40).set_sort_by_depth(True)
         nodes, cfg = self.builder.build(self.scene.camera, [path, triangle(0)])

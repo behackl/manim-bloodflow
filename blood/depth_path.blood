@@ -43,16 +43,16 @@ priv fn capsule(mut bins: Bins, path: DepthPath, start: V3, end: V3) fails { Bad
 
 // Bound the distance from a control to the finite chord in 3D. Screen
 // flatness alone misses curves which bow towards the eye and back.
-priv fn deviation(p: V3, a: V3, d: V3) -> f64 {
+priv fn flat_control(p: V3, a: V3, d: V3, limit: f64, depth_error: f64) -> bool {
     let delta = d.minus(a)
     let v = p.minus(a)
     let den = delta.dot(delta)
     let t = if den > 0.0 { (v.dot(delta) / den).clamp(0.0, 1.0) } else { 0.0 }
     let r = v.minus(delta.scale(t))
-    r.dot(r)
+    r.dot(r) <= limit && r.z.abs() <= depth_error
 }
 
-priv fn depth_curve(mut bins: Bins, path: DepthPath, a: V3, b: V3, c: V3, d: V3, depth: u64) fails { BadPacket } {
+priv fn depth_curve(mut bins: Bins, path: DepthPath, a: V3, b: V3, c: V3, d: V3, depth_error: f64, depth: u64) fails { BadPacket } {
     let cam = path.cam
     let near = cam.focal * 0.9999
     let hidden = cam.focal > 0.0 && a.z.min(b.z).min(c.z).min(d.z) > near
@@ -65,7 +65,7 @@ priv fn depth_curve(mut bins: Bins, path: DepthPath, a: V3, b: V3, c: V3, d: V3,
         scale *= cam.focal / (cam.focal - z).max(cam.focal * 0.0001)
     }
     let limit = 0.01 / (scale * scale)
-    if hidden || depth == 12 || (deviation(b, a, d) <= limit && deviation(c, a, d) <= limit) {
+    if hidden || depth == 12 || (flat_control(b, a, d, limit, depth_error) && flat_control(c, a, d, limit, depth_error)) {
         if path.radius > 0.0 { capsule(mut bins, path, a, d)? }
         else {
             let u = path_vertex(mut bins, path, a)?
@@ -80,8 +80,8 @@ priv fn depth_curve(mut bins: Bins, path: DepthPath, a: V3, b: V3, c: V3, d: V3,
     let abc = ab.plus(bc).scale(0.5)
     let bcd = bc.plus(cd).scale(0.5)
     let pivot = abc.plus(bcd).scale(0.5)
-    depth_curve(mut bins, path, a, ab, abc, pivot, depth + 1)?
-    depth_curve(mut bins, path, pivot, bcd, cd, d, depth + 1)?
+    depth_curve(mut bins, path, a, ab, abc, pivot, depth_error, depth + 1)?
+    depth_curve(mut bins, path, pivot, bcd, cd, d, depth_error, depth + 1)?
 }
 
 priv fn depth_path(mut bins: Bins, cam: Camera, group: u64, mut r: std.bytes.Reader) fails { BadPacket } {
@@ -98,6 +98,11 @@ priv fn depth_path(mut bins: Bins, cam: Camera, group: u64, mut r: std.bytes.Rea
         let d = vec3(mut r)?
         // The adapter verifies a convex planar contour for filled paths.
         if i == 0 && width == 0.0 { let _ = path_vertex(mut bins, path, a)? }
-        depth_curve(mut bins, path, a, b, c, d, 0)?
+        // Even a subpixel excursion in depth can change which side of a
+        // surface is visible. Bound depth error relative to the original
+        // cubic's range, not the shrinking range of each subdivision.
+        let span = a.z.max(b.z).max(c.z).max(d.z) - a.z.min(b.z).min(c.z).min(d.z)
+        let depth_error = if width > 0.0 { span / 256.0 } else { 1e40 }
+        depth_curve(mut bins, path, a, b, c, d, depth_error, 0)?
     }
 }
