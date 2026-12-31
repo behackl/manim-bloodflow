@@ -1,5 +1,11 @@
 # Bloodflow frame audit
 
+## After preview 8
+
+We compared the optimized renderer (`6e025c9`) with preview 8 (`9130db8`) on Linux x86-64 using Blood 0.0.28 and Manim `055931a09`. All 799 frames in each coverage mode matched byte for byte, including fresh draws and two-worker draws. The 26 default and 13 shared-coverage benchmark digests also matched at one and eight workers. No reference images or tolerances changed.
+
+For a separate check, we sent the same snapshots to both renderers during a Manim documentation build. All 16,249 calls returned identical RGBA pixels. Comparing the final media files across independent builds would not establish this: examples can use random inputs, and encoded output can vary. Both versions rendered 465 examples. The same four examples failed on both: `DissipatingPathExample`, `GraphAutoPosition`, `LaTeXTemplateLibrary` and `RotatingDifferentAxis`.
+
 ## Preview 8
 
 **Does the renderer give the same answer twice?** For each of 233 Manim cases we saved every frame, including the frames after the first disagreement with Cairo. Across 799 frames per mode, the cached, fresh and two-worker renders were byte-identical. Both modes also matched their own preview 7 output. The [capture instructions](#repeating-the-paired-capture) reproduce the current comparison without needing old builds.
