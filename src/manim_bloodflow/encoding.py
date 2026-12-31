@@ -121,7 +121,9 @@ def _flat_cubic(path, scale, offset):
         return b""  # As in display_points, even a nonfinite Z drops the path.
     ax, ay, _, bx, by, _, cx, cy, _, dx, dy, _ = coords
     style = _stroke_style(path.stroke)
-    if style != (0, 0) and points_equal_2d((ax, ay), (dx, dy), path.tolerance):
+    if style != (0, 0) and points_equal_2d(
+        path.points[0], path.points[-1], path.tolerance
+    ):
         dx, dy = ax, ay
     fill = _solid(tuple(path.fill.rgba.tolist()))
     stroke = _solid(tuple(path.stroke.paint.rgba.tolist()))
@@ -129,7 +131,7 @@ def _flat_cubic(path, scale, offset):
         return None
     sx, sy = scale.tolist()
     ox, oy = offset.tolist()
-    width = path.stroke.width * STROKE_WIDTH_UNIT * sx
+    width = path.stroke.width * STROKE_WIDTH_UNIT * scale[0]
     try:
         points = _CUBIC.pack(
             ax * sx + ox,

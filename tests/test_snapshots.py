@@ -1128,7 +1128,13 @@ class SnapshotTest(unittest.TestCase):
             fill_opacity=0.4,
             stroke_opacity=0.75,
         )
-        nodes, cfg = self.builder.build(scene.camera, [curve, Line()])
+        # NumPy float32 tolerances can round an open seam into a closed one
+        # if the comparison uses Python floats instead of the original points.
+        open_curve = CubicBezier(
+            *map(np.array, [[1.000011, 0, 0], [1.0, 2, 0], [-1.0, 1, 0], [1.0, 0, 0]]),
+            tolerance_for_point_equality=np.float32(1e-6),
+        )
+        nodes, cfg = self.builder.build(scene.camera, [curve, open_curve, Line()])
         batch = encoding._Batch(cfg, {}, {}, {})
         for node in nodes:
             fast = encoding._flat_path(node, cfg, batch.scale, batch.offset)
