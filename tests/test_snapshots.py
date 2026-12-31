@@ -584,9 +584,9 @@ class SnapshotTest(unittest.TestCase):
         self.scene.camera.background_color = "#37593B"
         face = triangle(0, "#9437DA").set_opacity(0.6)
         opts = Blood(samples=4, reinhard=True)
+        glow = replace(opts, bloom=1, threshold=2, parallel=True)
         np.testing.assert_array_equal(
-            self.image(face, options=opts),
-            self.image(face, options=replace(opts, bloom=1, threshold=2, parallel=True)),
+            self.image(face, options=opts), self.image(face, options=glow)
         )
 
     def test_sample_coverage_and_no_cracks(self):
