@@ -73,14 +73,13 @@ priv fn cross_layer(mut stack: Vec<Inside>, colors: [simd<f64, 4>], hit: Hit) ->
 }
 
 priv fn write_joint(mut dst: [u8], index: u64, value: simd<f64, 4>) {
-    let rgba = std.simd.f64x4.to_array(value)
-    if rgba[3] <= 0.0 { return }
-    for c in 0..4 {
-        let k = index * 4 + c
-        let v = rgba[c] + (1.0 - rgba[3] / 255.0) * dst[k].to_f64()
-        // Accumulating disjoint pieces can put a tie just below half.
-        dst[k] = (v + 1e-10).clamp(0.0, 255.0).round().to_u8()
-    }
+    let alpha = std.simd.f64x4.lane(value, 3)
+    if alpha <= 0.0 { return }
+    let k = index * 4
+    let out = value + texel(dst, k) * lanes(1.0 - alpha / 255.0)
+    // Accumulating disjoint pieces can put a tie just below half.
+    let rgba = std.simd.f64x4.clamp(out + lanes(1e-10), 0.0, 255.0)
+    let _ = store_rgba(mut dst, k, rgba, false)
 }
 
 priv fn joint_row(mut g: Grid, mut dst: [u8], y: u64, cuts: [f64], colors: [simd<f64, 4>]) {
