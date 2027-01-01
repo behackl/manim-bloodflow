@@ -25,15 +25,15 @@ jobs:
             version: 0.0.25
             sha256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
           - os: ubuntu-24.04
-            sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+            sha256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
           - os: macos-15
-            sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+            sha256: 302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed
           - os: windows-2025
-            sha256: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+            sha256: cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec
     uses: ./.github/workflows/wheel.yml
     with:
       os: ${{ matrix.os }}
-      version: ${{ matrix.version || '0.0.28' }}
+      version: ${{ matrix.version || '0.0.30' }}
       sha256: ${{ matrix.sha256 }}
 
   latest:

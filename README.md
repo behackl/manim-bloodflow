@@ -32,14 +32,14 @@ The pinned revision also reports version 0.22.1. The version string alone won't 
 
 ## Render your first scene
 
-Start in a fresh checkout. You'll need [uv](https://docs.astral.sh/uv/), Manim's [system dependencies](https://docs.manim.community/en/stable/installation.html) and **Blood 0.0.25 or newer**. We recommend [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Blood is still in pre-alpha: newer compilers are welcome but may introduce breaking changes. Installing a wheel doesn't require a compiler.
+Start in a fresh checkout. You'll need [uv](https://docs.astral.sh/uv/), Manim's [system dependencies](https://docs.manim.community/en/stable/installation.html) and **Blood 0.0.25 or newer**. We recommend [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30). Blood is still in pre-alpha: newer compilers are welcome but may introduce breaking changes. Installing a wheel doesn't require a compiler.
 
 On Linux and macOS, extract the compiler archive and add its directory to `PATH`, keeping `share/` and `std-store/` next to `blood`.
 
 - **Linux x86-64:** use Clang 16 or newer. On Ubuntu 24.04, install `clang pkg-config libcairo2-dev libpango1.0-dev`. If Blood warns about your Clang version, use `BLOOD_CC` to select another compiler; we tested with Clang 22.1.8.
-- **Apple Silicon:** use macOS 15 or newer, `xcode-select --install`, and `brew install pkg-config cairo pango`. Use native arm64 Python and Blood, not Rosetta.
-- **Windows x86-64 (experimental):** follow [Blood's Windows prerequisites](https://github.com/anomalyco/blood/blob/v0.0.28/docs/windows-bootstrap.md#what-you-need) for LLVM, Visual Studio Build Tools and the Windows SDK. Extract the Windows zip and add its `bin` directory to `PATH`, keeping `share/` alongside `bin/`.
-- Linux ARM64 is unverified.
+- **Apple Silicon:** use macOS 15 or newer and native arm64 Python and Blood, not Rosetta. Install the Command Line Tools with `xcode-select --install` and run `brew install pkg-config cairo pango`. Blood 0.0.30 requires Apple Clang 17+ or upstream Clang 18+. Check with `clang --version`.
+- **Windows x86-64 (experimental):** follow [Blood's Windows prerequisites](https://github.com/anomalyco/blood/blob/v0.0.30/docs/windows-bootstrap.md#what-you-need) for LLVM, Visual Studio Build Tools and the Windows SDK. Extract the Windows zip and add its `bin` directory to `PATH`, keeping `share/` alongside `bin/`.
+- **Linux ARM64 (unverified):** Blood 0.0.30 requires Clang 18 or newer.
 
 From the repository root (in PowerShell, activate with `.venv\Scripts\Activate.ps1` instead of `source`):
 
