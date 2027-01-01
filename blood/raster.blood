@@ -254,9 +254,11 @@ priv fn row_bands(mut cuts: [f64], active: [u64], edges: [Edge], top: f64, share
     for id in active {
         let e = edges[id]
         if e.a.y == e.b.y { continue }
+        // Shared edges in the same row need not start in height order.
+        lo = lo.min(e.a.y).min(e.b.y).max(top)
         hi = hi.max(e.a.y).max(e.b.y)
         if count > limit {
-            if hi >= top + 1.0 { break }
+            if lo == top && hi >= top + 1.0 { break }
             continue
         }
         if e.a.x != e.b.x {
@@ -310,6 +312,16 @@ priv fn sort_bin(mut hits: [Hit]) {
     }
 }
 
+// Turn bucket counts into write offsets for a stable scatter.
+priv fn bucket_starts(mut counts: [u64]) {
+    let start: u64 = 0
+    for i in 0..counts.len() {
+        let n = counts[i]
+        counts[i] = start
+        start += n
+    }
+}
+
 // Group crowded rows into narrow x bins. Scatter stably so equal
 // crossings stay in the same order as in the direct sort.
 priv fn sort_hits(mut hits: Vec<Hit>, mut scratch: Vec<Hit>, width: u64) {
@@ -318,19 +330,14 @@ priv fn sort_hits(mut hits: Vec<Hit>, mut scratch: Vec<Hit>, width: u64) {
     // x is already clipped to [0, width], including the right endpoint.
     let scale = 255.0 / width.to_f64()
     for h in hits { ends[(h.x * scale).to_u32().to_u64()] += 1 }
-    let start: u64 = 0
-    for i in 0..256 {
-        let n = ends[i]
-        ends[i] = start
-        start += n
-    }
+    bucket_starts(mut ends)
     while scratch.len() < hits.len() { scratch.push(hits[0]) }
     for h in hits {
         let i = (h.x * scale).to_u32().to_u64()
         scratch[ends[i]] = h
         ends[i] += 1
     }
-    start = 0
+    let start: u64 = 0
     for end in ends {
         if end > start + 1 { sort_bin(mut scratch[start..end]) }
         start = end

@@ -5,6 +5,19 @@ import numpy as np
 from manim_bloodflow import native
 
 
+def _rectangle(packet, points, color):
+    # Four straight cubics; endpoints duplicated for the handles.
+    native.append_path(
+        packet,
+        np.repeat(points, 4, axis=0)[2:-2],
+        [(0, 16)],
+        0,
+        0,
+        (0, 0, 0, 0),
+        [b"", bytes(color), b""],
+    )
+
+
 def test_joint_rectangles():
     rng = np.random.default_rng(20261228)
     n = 8
@@ -25,16 +38,7 @@ def test_joint_rectangles():
             p = np.array([[x0, y0], [x0, y1], [x1, y1], [x1, y0], [x0, y0]]) / n
             if rng.integers(2):
                 p = p[::-1]
-            # Four straight cubics; endpoints duplicated for the handles.
-            native.append_path(
-                packet,
-                np.repeat(p, 4, axis=0)[2:-2],
-                [(0, 16)],
-                0,
-                0,
-                (0, 0, 0, 0),
-                [b"", bytes(color.tolist()), b""],
-            )
+            _rectangle(packet, p, color.tolist())
             box = img[max(0, y0) : max(0, y1), max(0, x0) : max(0, x1)]
             alpha = color[3] / 255
             color[3] = 255
@@ -45,3 +49,15 @@ def test_joint_rectangles():
         for parallel in (False, True):
             actual = native.draw(w, h, packet, parallel=parallel)
             np.testing.assert_array_equal(actual, expected, err_msg=f"sample {sample}")
+
+
+def test_dense_row_includes_the_earliest_edge():
+    # The last rectangle contains all the others. Even when there are too
+    # many vertex heights to integrate separately, the union is 3/4 white.
+    packet = bytearray(b"BFC1" + bytes(4) + bytes.fromhex("fbffffff"))
+    for top in np.linspace(32.75, 32.25, 40):
+        p = np.array([[0, top], [0, 33], [1, 33], [1, top], [0, top]])
+        _rectangle(packet, p, [255] * 4)
+    for parallel in (False, True):
+        image = native.draw(1, 33, packet, parallel=parallel)
+        np.testing.assert_array_equal(image[32, 0], [191] * 4)

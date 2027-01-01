@@ -19,11 +19,27 @@ priv fn add_joint(mut group: Joint, edges: [Edge], paint: Paint) {
     }
 }
 
+// Joint fills enter the scan on whole rows. Their fractional heights
+// still determine coverage, but need not break ties within a row.
+priv fn group_by_row(mut edges: Vec<Edge>, height: u64) {
+    if edges.len() <= 64 { sort_edges(mut edges); return }
+    let offsets = Vec.filled<u64>(height + 1, 0)
+    for e in edges { offsets[clip(e.a.y.min(e.b.y), height)] += 1 }
+    bucket_starts(mut offsets)
+    let grouped = Vec.filled<Edge>(edges.len(), edges[0])
+    for e in edges {
+        let row = clip(e.a.y.min(e.b.y), height)
+        grouped[offsets[row]] = e
+        offsets[row] += 1
+    }
+    std.mem.swap(mut edges, mut grouped)
+}
+
 priv fn flush_joint(mut g: Grid, mut dst: [u8]) {
     let group = Joint {}
     std.mem.swap(mut group, mut g.joint)
     if group.edges.is_empty() { return }
-    sort_edges(mut group.edges)
+    group_by_row(mut group.edges, g.h)
     let style = Brush { start: 0, end: 0 }
     let first = group.edges[0]
     if g.queue {
