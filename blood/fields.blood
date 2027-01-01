@@ -104,6 +104,9 @@ priv struct Rows {
     colors: Vec<simd<f64, 4>> = [],
 }
 
+// Keep both filter loops out of the scanline loop. Inlining them together
+// slowed down long image spans on Blood 0.0.30.
+@inline(never)
 priv fn horizontal(mut cache: Rows, paint: Paint, src: u64, taps: u64) {
     let slot = src % 4
     if cache.tags[slot] == src { return }
@@ -120,6 +123,7 @@ priv fn horizontal(mut cache: Rows, paint: Paint, src: u64, taps: u64) {
     cache.tags[slot] = src
 }
 
+@inline(never)
 priv fn grid_span(mut cache: Rows, mut dst: [u8], paint: Paint, row: u64, start: u64, end: u64, y: u64) {
     let style = paint.style
     let taps: u64 = if style.filter == 1 { 2 } else { 4 }
@@ -147,10 +151,20 @@ priv fn grid_span(mut cache: Rows, mut dst: [u8], paint: Paint, row: u64, start:
         horizontal(mut cache, paint, src, taps)
         rows[j] = src % 4 * width
     }
+
+    // Check the row bounds once per span. Bilinear uses only a and b;
+    // the two unused offsets stay at zero.
+    let a = cache.colors[rows[0]..rows[0] + width]
+    let b = cache.colors[rows[1]..rows[1] + width]
+    let c = cache.colors[rows[2]..rows[2] + width]
+    let d = cache.colors[rows[3]..rows[3] + width]
     for i in 0..width {
         let k = 4 * (row + start + i)
-        let color = std.simd.f64x4.splat(0.0)
-        for j in 0..taps { color += cache.colors[rows[j] + i] * std.simd.f64x4.splat(ky.weights[j]) }
+        let color = a[i] * lanes(ky.weights[0]) + b[i] * lanes(ky.weights[1])
+        if taps == 4 {
+            color += c[i] * lanes(ky.weights[2])
+            color += d[i] * lanes(ky.weights[3])
+        }
         if !store_sample(mut dst, k, color, style.opacity, true) {
             sample_grid(mut dst, style, paint.pixels, row + start + i, (start + i).to_f64() + 0.5, py, style.opacity)
         }
