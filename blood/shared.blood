@@ -26,13 +26,27 @@ priv fn group_by_row(mut edges: Vec<Edge>, height: u64) {
     let offsets = Vec.filled<u64>(height + 1, 0)
     for e in edges { offsets[clip(e.a.y.min(e.b.y), height)] += 1 }
     bucket_starts(mut offsets)
-    let grouped = Vec.filled<Edge>(edges.len(), edges[0])
+    // A second edge array could cost 80 MB at MAX_QUEUED_ITEMS.
+    // Record just the destination of each edge and follow the cycles.
+    let dest: Vec<u32> = []
+    dest.reserve(edges.len())
     for e in edges {
         let row = clip(e.a.y.min(e.b.y), height)
-        grouped[offsets[row]] = e
+        dest.push(offsets[row].to_u32())
         offsets[row] += 1
     }
-    std.mem.swap(mut edges, mut grouped)
+    for i in 0..edges.len() {
+        let j = dest[i].to_u64()
+        if j == i { continue }
+        let item = edges[i]
+        while j != i {
+            std.mem.swap(mut item, mut edges[j])
+            let next = dest[j].to_u64()
+            dest[j] = j.to_u32()
+            j = next
+        }
+        edges[i] = item
+    }
 }
 
 priv fn flush_joint(mut g: Grid, mut dst: [u8]) {

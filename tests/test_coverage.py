@@ -21,7 +21,8 @@ def _rectangle(packet, points, color):
 def test_joint_rectangles():
     rng = np.random.default_rng(20261228)
     n = 8
-    for sample in range(128):
+    # Include groups large enough to exercise the row permutation.
+    for sample, limit in enumerate([16] * 128 + [64] * 16):
         h = int(rng.choice([1, 3, 7, 33, 65]))
         w = int(rng.choice([1, 4, 11]))
         bg = rng.integers(0, 256, 4)
@@ -30,7 +31,7 @@ def test_joint_rectangles():
         img = np.zeros((h * n, w * n, 4), float)
         if bg[3]:
             img[:] = bg
-        for _ in range(rng.integers(1, 16)):
+        for _ in range(rng.integers(1, limit)):
             x0, x1 = sorted(rng.integers(-n, n * (w + 1) + 1, 2))
             y0, y1 = sorted(rng.integers(-n, n * (h + 1) + 1, 2))
             color = rng.integers(0, 256, 4)
